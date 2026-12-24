@@ -1,0 +1,175 @@
+import { Surreal, type Tokens } from "surrealdb";
+
+const STORAGE_KEY = "surreal-ngac.native-tokens.v1";
+const httpOrigin = (import.meta.env.VITE_SURREAL_HTTP ?? "/surreal").replace(/\/$/, "");
+
+export const surrealConfig = {
+  namespace: import.meta.env.VITE_SURREAL_NS ?? "ngac",
+  database: import.meta.env.VITE_SURREAL_DB ?? "main",
+  access: import.meta.env.VITE_SURREAL_ACCESS ?? "app_user",
+  httpOrigin,
+  apiBase: `${httpOrigin}/api/${import.meta.env.VITE_SURREAL_NS ?? "ngac"}/${import.meta.env.VITE_SURREAL_DB ?? "main"}`,
+};
+
+function websocketUrl() {
+  if (/^https?:\/\//.test(httpOrigin)) {
+    return `${httpOrigin.replace(/^http/, "ws")}/rpc`;
+  }
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${window.location.host}${httpOrigin}/rpc`;
+}
+
+function readStoredTokens(): Tokens | null {
+  try {
+    const value = sessionStorage.getItem(STORAGE_KEY);
+    if (!value) return null;
+    const parsed = JSON.parse(value) as Tokens;
+    return typeof parsed.access === "string" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+let currentTokens: Tokens | null = readStoredTokens();
+const listeners = new Set<(tokens: Tokens | null) => void>();
+
+function publishTokens(tokens: Tokens | null) {
+  currentTokens = tokens;
+  if (tokens) {
+    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(tokens));
+  } else {
+    sessionStorage.removeItem(STORAGE_KEY);
+  }
+  listeners.forEach((listener) => listener(tokens));
+}
+
+export const db = new Surreal();
+
+// The SDK emits this after signin/signup and every automatic refresh rotation.
+// Keeping the latest pair here also keeps the Custom API fetch client current.
+db.subscribe("auth", (tokens) => {
+  publishTokens(tokens?.access ? tokens : null);
+});
+
+async function connect() {
+  if (!db.isConnected) {
+    await db.connect(websocketUrl(), {
+      // Do not preselect NS/DB here: hardened servers may deny the guest RPC
+      // `use` method. Record signup/signin below carries NS/DB explicitly.
+      // Refresh shortly before the 15-minute access token expires.
+      expiryMargin: 60,
+      reconnect: true,
+    });
+  }
+}
+
+export async function signIn(username: string, password: string) {
+  await connect();
+  const tokens = await db.signin({
+    namespace: surrealConfig.namespace,
+    database: surrealConfig.database,
+    access: surrealConfig.access,
+    variables: { username, password },
+  });
+  publishTokens(tokens);
+  return tokens;
+}
+
+export async function signUp(name: string, username: string, password: string) {
+  await connect();
+  const tokens = await db.signup({
+    namespace: surrealConfig.namespace,
+    database: surrealConfig.database,
+    access: surrealConfig.access,
+    variables: { name, username, password },
+  });
+  publishTokens(tokens);
+  return tokens;
+}
+
+export async function restoreSession() {
+  await connect();
+  const saved = currentTokens;
+  if (!saved) return null;
+  try {
+    // Passing the pair explicitly uses the refresh grant and rotates it. This
+    // avoids depending on an access JWT that expired while the tab was closed.
+    const tokens = await db.authenticate(saved);
+    publishTokens(tokens);
+    return tokens;
+  } catch (error) {
+    try {
+      await db.invalidate();
+    } catch {
+      // Local state is cleared below even if the server is unavailable.
+    }
+    publishTokens(null);
+    throw error;
+  }
+}
+
+export async function renewSession() {
+  await connect();
+  if (!currentTokens) throw new Error("没有可续期的会话");
+  const tokens = await db.authenticate(currentTokens);
+  publishTokens(tokens);
+  return tokens;
+}
+
+/**
+ * The only logout method exposed to the UI.
+ *
+ * revoke() invalidates the refresh grant on the server. invalidate() then
+ * clears the current SDK connection immediately. As documented by SurrealDB,
+ * an already issued JWT remains self-contained until its own expiry unless a
+ * server-side AUTHENTICATE + jti state check is added.
+ */
+export async function logout() {
+  const tokens = currentTokens;
+  let revokeError: unknown = null;
+
+  try {
+    if (tokens?.refresh) {
+      // Pass the captured pair: revoke publishes an auth event without the
+      // refresh token, so reading currentTokens afterwards would be too late.
+      await db.revoke(tokens);
+    }
+  } catch (error) {
+    revokeError = error;
+  } finally {
+    try {
+      await db.invalidate();
+    } catch {
+      // Local logout still completes if the socket has already disconnected.
+    }
+    publishTokens(null);
+  }
+
+  return {
+    revoked: revokeError === null && Boolean(tokens?.refresh),
+    warning: revokeError instanceof Error ? revokeError.message : revokeError ? String(revokeError) : null,
+  };
+}
+
+export function getTokens() {
+  return currentTokens;
+}
+
+export function subscribeTokens(listener: (tokens: Tokens | null) => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function accessTokenExpiry(token: string | undefined) {
+  if (!token) return null;
+  try {
+    const payload = token.split(".")[1];
+    const normalized = payload.replace(/-/g, "+").replace(/_/g, "/");
+    const decoded = JSON.parse(atob(normalized)) as { exp?: number };
+    return decoded.exp ? new Date(decoded.exp * 1000) : null;
+  } catch {
+    return null;
+  }
+}

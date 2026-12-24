@@ -1,0 +1,23 @@
+# JavaScript dependencies and generated builds
+frontend/node_modules/
+frontend/dist/
+
+# Local environment files (keep .env.example)
+**/.env
+**/.env.local
+**/.env.*.local
+
+# Logs and runtime files
+*.log
+*.pid
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Local delivery archives
+/*.zip

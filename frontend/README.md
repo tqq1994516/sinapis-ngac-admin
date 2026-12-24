@@ -1,0 +1,122 @@
+# SurrealDB 原生认证 + NGAC Custom API 前端样例
+
+这是一个 React + TypeScript + Vite 样例，连接项目根目录定义的 SurrealDB 4.0 `ngac/main` 数据库。
+
+## 边界
+
+- **仅以下认证操作使用 SurrealDB JavaScript SDK**：`signup`、`signin`、恢复/续期 token，以及封装的 `logout`。
+- **所有业务操作只调用 `DEFINE API`**：`/auth/me`、资源 CRUD、`/ngac/check`、`/ngac/explain`、`/ngac/graph`。
+- 前端不执行 SQL，不直接读写 `app_user`、`resource`、`node` 或策略边表，也不需要独立业务后端。
+- 页面业务层只看到一个 `logout()`；其内部组合 `revoke()` 和 `invalidate()`。
+
+## 启动
+
+先按项目根目录 README 启动 SurrealDB 4.0.0 并导入框架与样例数据，然后：
+
+```powershell
+cd frontend
+Copy-Item .env.example .env
+npm ci
+npm run dev
+```
+
+打开 `http://localhost:5173`。开发服务器将 `/surreal` 的 HTTP 与 WebSocket 请求代理到 `.env` 中的 `VITE_SURREAL_TARGET`，默认是 `http://127.0.0.1:18000`，因此本地不需要额外配置浏览器 CORS。
+
+演示账号：
+
+| 账号 | 密码 | 用途 |
+| --- | --- | --- |
+| `alice` | `Password#123` | 普通成员：资源读取/创建、权限允许与拒绝示例 |
+| `carol` | `Password#123` | Acme 管理员：审计解释、图与管理能力 |
+| `superadmin` | `SuperAdmin#123` | 平台超管：跨租户与全图 |
+
+也可在页面注册新账号。样例 `DEFINE ACCESS app_user` 会在同一个 SIGNUP 块中创建 `app_user`、NGAC user node 和到 `ua_acme_member` 的 ASSIGN，因此注册后可立即调用业务 API。**生产环境不应直接沿用公开注册即成为租户成员的策略，应改为邀请或管理员审核开通。**
+
+## 认证实现
+
+`src/lib/surreal-auth.ts`：
+
+```ts
+await db.signup({ namespace, database, access, variables });
+await db.signin({ namespace, database, access, variables });
+
+// UI 只调用 logout()，不需要知道下面这些步骤。
+await db.revoke(tokens); // 服务端撤销 refresh grant
+await db.invalidate();  // 当前 SDK 连接立即退出认证状态
+```
+
+实现细节：
+
+1. access 默认 15 分钟，refresh grant/session 默认 30 天，由 SurQL 的 `DEFINE ACCESS ... WITH REFRESH` 配置。
+2. SDK 在 access 到期前自动续期并轮换 refresh；`auth` 事件把最新 token 对同步到封装层，Custom API 始终读取最新 access。
+3. token 对放在 `sessionStorage`，只用于当前标签页会话恢复。恢复时显式调用 `authenticate({access, refresh})`，避免依赖已经过期的 access。
+4. 当前服务可能禁止 guest RPC 的 `USE`，所以 `connect()` 不预选 NS/DB；NS/DB 只放在 record `signup/signin` 参数中。
+5. `src/lib/custom-api.ts` 只发 HTTP `Authorization: Bearer <原生JWT>`；SurrealDB 在 Custom API 前验证 JWT，`fn::mw::auth` 再从 `$auth` 获取 `app_user` record ID 并建立 NGAC 上下文。
+6. 旧的 `sat_` opaque token 路径仍保留：它继续通过 `X-Access-Token` 和 `auth_session` 验证，两套客户端互不影响。
+
+## 登出的准确语义
+
+- `revoke()`：撤销 refresh grant，之后不能再换取新 token；本 smoke 已验证旧 refresh 重放失败。
+- `invalidate()`：立即使**当前 SDK 连接**退出认证状态。
+- 已签发的原生 access JWT 默认是自包含凭证。仅执行上述两步，并不意味着其他设备上已经签发的 access JWT 会立即全局失效；它仍按自身 exp 过期。
+- 如要求所有连接的 access token 都即时全局失效，需要增加 `AUTHENTICATE + jti` 状态校验或类似服务端撤销列表。本样例没有把这一限制伪装成“全局即时登出”。
+- 浏览器封装只是开发体验边界，不是安全边界：前端代码可以被查看或修改，真正的鉴权仍在数据库 Custom API 和 NGAC 函数中执行。
+
+## 页面中的 Custom API 示例
+
+- 当前身份：`GET /auth/me`，原生路径的 `session` 为 `null`，`context.auth_mode = "native"`。
+- 资源中心：`GET /resources`、`POST /resources`、`DELETE /resources/:id`。
+- 权限诊断：`POST /ngac/check`；管理员可调用 `POST /ngac/explain` 查看阻塞点与证据。
+- 图审计：`GET /ngac/graph`，平台超管可留空 tenant 查询全图。
+- 最近响应面板展示每次业务请求的真实 JSON，便于对照 SurQL 函数调试。
+
+## 验证
+
+SurrealDB 服务与 seed 就绪后：
+
+```powershell
+cd frontend
+npm run lint       # TypeScript + ESLint
+npm run build      # 生产构建
+npm run test:sdk   # 真实 WebSocket SDK + HTTP Custom API 全链路
+```
+
+`test:sdk` 覆盖：原生注册、`$auth` 身份上下文、新用户 NGAC 权限、资源创建、封装登出、refresh 重放失败、既有 carol 登录及管理员清理。GitHub Actions 也会执行这些检查。
+
+## GitHub Pages 部署
+
+仓库根目录的 `.github/workflows/pages.yml` 会在推送到 `main` 分支的相关变更后自动运行，也可在 Actions 中手动执行。工作流会启动**临时内存 SurrealDB**、导入框架和样例数据、运行真实 JS SDK/Custom API smoke，随后停止数据库并发布静态前端。因此，只要求 Action 阶段验证前端可用时，**不需要部署持久数据库，也不需要配置任何仓库变量**。
+
+1. 将项目推送到 GitHub，默认发布分支为 `main`；使用其他分支时需修改 workflow 的 `branches`。
+2. 打开仓库 **Settings → Pages**，在 **Build and deployment → Source** 选择 **GitHub Actions**。
+3. 运行 **Deploy frontend to GitHub Pages**。项目站点会自动使用 `/<repository>/` 作为资源及路由前缀；名为 `<owner>.github.io` 的用户/组织站点自动使用 `/`。
+
+未配置 `VITE_SURREAL_HTTP` 时，发布 bundle 使用 `https://surrealdb.invalid` 占位地址：Action 内的前端功能验证是真实的，但 Action 结束后公开 Pages 页面不能登录或查询数据。这是预期行为，不会把临时 Runner 地址伪装成持久服务。
+
+如果以后希望公开 Pages 也能持续登录和操作数据，再部署公网 SurrealDB，并在 **Settings → Secrets and variables → Actions → Variables** 配置以下可选变量后重新运行工作流：
+
+| Variable | 示例 / 默认值 | 说明 |
+| --- | --- | --- |
+| `VITE_SURREAL_HTTP` | `https://db.example.com` | 持久公网 SurrealDB HTTPS 地址；不配置即使用上述占位地址 |
+| `VITE_SURREAL_NS` | `ngac` | namespace |
+| `VITE_SURREAL_DB` | `main` | database |
+| `VITE_SURREAL_ACCESS` | `app_user` | record access 名称 |
+
+此时还应在 SurrealDB 的 CORS 配置中允许 Pages origin，例如 `https://<owner>.github.io`，并确认 `https://.../api/ngac/main/health` 与 `wss://.../rpc` 可从公网访问。不要把 root 密码或管理凭据写入这些变量；`VITE_` 值会进入公开的前端 bundle。
+
+> 公开 Pages 不建议直接连接生产数据库。当前样例 SIGNUP 会让新用户自动成为 Acme 成员，公开部署前应改为邀请或管理员审核开通，并使用专门的演示库与最小权限配置。
+
+本地验证 Pages 构建：
+
+```powershell
+cd frontend
+$env:MIAODA_CLIENT_BASE_PATH="/your-repository/"
+$env:VITE_SURREAL_HTTP="https://db.example.com"
+npm run build:pages
+```
+
+静态产物位于 `frontend/dist/pages`。普通 `npm run build` 的既有输出结构和本地开发代理均不受影响。
+
+## 其他部署提示
+
+`VITE_SURREAL_HTTP=/surreal` 的同源代理由 Vite **开发服务器**提供。部署静态构建时，应将 `VITE_SURREAL_HTTP` 改为 SurrealDB 的绝对 HTTPS 地址并配置允许的 CORS origin，或者由你的网关提供同样的 `/surreal` 反向代理。生产环境还应启用 TLS、替换演示密码、限制 root/SQL 管理面，并按实际开通流程修改原生 SIGNUP。

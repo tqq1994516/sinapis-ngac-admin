@@ -1,0 +1,114 @@
+name: surreal-ngac-ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: surreal-ngac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integration:
+    name: SurrealDB 4.0, SurQL, E2E, frontend and JS SDK
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SURREAL_VERSION: "4.0.0"
+      SURREAL_URL: "http://127.0.0.1:18000"
+      SURREAL_USER: "root"
+      SURREAL_PASS: "root"
+      SURREAL_NS: "ngac"
+      SURREAL_DB: "main"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install SurrealDB ${{ env.SURREAL_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/surreal.tgz \
+            "https://github.com/surrealdb/surrealdb/releases/download/v${SURREAL_VERSION}/surreal-v${SURREAL_VERSION}.linux-amd64.tgz"
+          tar -xzf /tmp/surreal.tgz -C /tmp
+          chmod +x /tmp/surreal
+          sudo mv /tmp/surreal /usr/local/bin/surreal
+          surreal version
+
+      - name: Start SurrealDB (in-memory)
+        run: |
+          set -euo pipefail
+          nohup surreal start memory \
+            --bind 127.0.0.1:18000 \
+            --user "$SURREAL_USER" \
+            --pass "$SURREAL_PASS" \
+            --log warn \
+            --deny-arbitrary-query record,guest \
+            > surreal.log 2>&1 &
+          echo $! > surreal.pid
+
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS "$SURREAL_URL/version" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "SurrealDB did not start in time; logs:" >&2
+            cat surreal.log >&2
+            exit 1
+          fi
+          curl -fsS "$SURREAL_URL/version"
+          echo
+
+      - name: Import framework and example seed data
+        run: python scripts/import_surql.py
+
+      - name: Validate imported data and NGAC seed invariants
+        run: python scripts/validate_data.py
+
+      - name: Run end-to-end custom API test suite
+        run: python scripts/e2e_test.py
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Lint, typecheck and build frontend
+        working-directory: frontend
+        run: |
+          npm run lint
+          npm run build
+
+      - name: Verify native JS SDK signup, custom API and encapsulated logout
+        working-directory: frontend
+        run: npm run test:sdk
+
+      - name: Stop SurrealDB and show logs on failure
+        if: always()
+        run: |
+          if [ -f surreal.pid ]; then
+            kill "$(cat surreal.pid)" 2>/dev/null || true
+          fi
+          if [ -f surreal.log ]; then
+            echo "===== surreal.log (tail) ====="
+            tail -n 120 surreal.log || true
+          fi

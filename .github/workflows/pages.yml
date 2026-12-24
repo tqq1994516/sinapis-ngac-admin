@@ -1,0 +1,175 @@
+name: Deploy frontend to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - "framework/**"
+      - "example/**"
+      - "scripts/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SURREAL_VERSION: "4.0.0"
+      SURREAL_URL: "http://127.0.0.1:18000"
+      SURREAL_USER: "root"
+      SURREAL_PASS: "root"
+      SURREAL_NS: "ngac"
+      SURREAL_DB: "main"
+      SURREAL_ACCESS: "app_user"
+      # Optional: only needed when the published Pages site should keep
+      # connecting to a real database after this Action has finished.
+      VITE_SURREAL_HTTP: ${{ vars.VITE_SURREAL_HTTP }}
+      VITE_SURREAL_NS: ${{ vars.VITE_SURREAL_NS }}
+      VITE_SURREAL_DB: ${{ vars.VITE_SURREAL_DB }}
+      VITE_SURREAL_ACCESS: ${{ vars.VITE_SURREAL_ACCESS }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Install SurrealDB ${{ env.SURREAL_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/surreal.tgz \
+            "https://github.com/surrealdb/surrealdb/releases/download/v${SURREAL_VERSION}/surreal-v${SURREAL_VERSION}.linux-amd64.tgz"
+          tar -xzf /tmp/surreal.tgz -C /tmp
+          chmod +x /tmp/surreal
+          sudo mv /tmp/surreal /usr/local/bin/surreal
+          surreal version
+
+      - name: Start temporary in-memory SurrealDB
+        run: |
+          set -euo pipefail
+          nohup surreal start memory \
+            --bind 127.0.0.1:18000 \
+            --user "$SURREAL_USER" \
+            --pass "$SURREAL_PASS" \
+            --log warn \
+            --deny-arbitrary-query record,guest \
+            > surreal.log 2>&1 &
+          echo $! > surreal.pid
+
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS "$SURREAL_URL/version" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "SurrealDB did not start in time; logs:" >&2
+            cat surreal.log >&2
+            exit 1
+          fi
+
+      - name: Import framework and sample data
+        run: python scripts/import_surql.py
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Lint and typecheck
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Verify frontend SDK and Custom API against temporary database
+        working-directory: frontend
+        run: npm run test:sdk
+
+      - name: Resolve site base path and optional public database settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          repository="${GITHUB_REPOSITORY#*/}"
+          owner="${GITHUB_REPOSITORY%%/*}"
+          if [ "$repository" = "$owner.github.io" ]; then
+            base_path="/"
+          else
+            base_path="/$repository/"
+          fi
+
+          public_http="${VITE_SURREAL_HTTP:-}"
+          if [ -z "$public_http" ]; then
+            public_http="https://surrealdb.invalid"
+            echo "::warning::No VITE_SURREAL_HTTP repository variable is set. The Action-only database checks passed, but the published static preview has no live database."
+          else
+            case "$public_http" in
+              https://*) ;;
+              *)
+                echo "::error::VITE_SURREAL_HTTP must start with https:// because GitHub Pages is served over HTTPS."
+                exit 1
+                ;;
+            esac
+          fi
+
+          {
+            echo "MIAODA_CLIENT_BASE_PATH=$base_path"
+            echo "VITE_SURREAL_HTTP=$public_http"
+            echo "VITE_SURREAL_NS=${VITE_SURREAL_NS:-ngac}"
+            echo "VITE_SURREAL_DB=${VITE_SURREAL_DB:-main}"
+            echo "VITE_SURREAL_ACCESS=${VITE_SURREAL_ACCESS:-app_user}"
+          } >> "$GITHUB_ENV"
+          echo "Pages base path: $base_path"
+
+      - name: Build static Pages site
+        working-directory: frontend
+        run: npm run build:pages
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: frontend/dist/pages
+
+      - name: Stop temporary SurrealDB and show logs on failure
+        if: always()
+        run: |
+          if [ -f surreal.pid ]; then
+            kill "$(cat surreal.pid)" 2>/dev/null || true
+          fi
+          if [ -f surreal.log ]; then
+            echo "===== surreal.log (tail) ====="
+            tail -n 120 surreal.log || true
+          fi
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

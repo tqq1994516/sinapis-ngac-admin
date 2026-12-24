@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""End-to-end verification for the SurrealDB 4.0 NGAC + custom auth scaffold.
+
+Uses only the Python standard library. Run after starting SurrealDB and importing the
+framework + example seed files:
+
+    python scripts/e2e_test.py
+
+Environment overrides:
+    SURREAL_URL   default http://127.0.0.1:18000
+    API_PREFIX    default /api/ngac/main
+    WAIT_SECONDS  default 30
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+BASE = os.environ.get("SURREAL_URL", "http://127.0.0.1:18000").rstrip("/")
+API = os.environ.get("API_PREFIX", "/api/ngac/main").rstrip("/")
+WAIT_SECONDS = int(os.environ.get("WAIT_SECONDS", "30"))
+
+PASSED = 0
+FAILED = 0
+
+
+def check(condition: bool, label: str, detail: object = None) -> None:
+    global PASSED, FAILED
+    if condition:
+        PASSED += 1
+        print(f"  PASS  {label}")
+    else:
+        FAILED += 1
+        print(f"  FAIL  {label}")
+        if detail is not None:
+            text = json.dumps(detail, ensure_ascii=False, default=str)
+            print(f"        {text[:1000]}")
+
+
+def section(name: str) -> None:
+    print(f"\n== {name} ==")
+
+
+def request(
+    method: str,
+    path: str,
+    body: object = None,
+    token: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, object]:
+    hdr = {"Accept": "application/json"}
+    if token is not None:
+        hdr["X-Access-Token"] = token
+    if headers:
+        hdr.update(headers)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        hdr["Content-Type"] = "application/json"
+    req = urllib.request.Request(BASE + path, data=data, headers=hdr, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+            try:
+                return resp.status, json.loads(raw) if raw else None
+            except json.JSONDecodeError:
+                return resp.status, raw
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8")
+        try:
+            return exc.code, json.loads(raw) if raw else None
+        except json.JSONDecodeError:
+            return exc.code, raw
+
+
+def api(method: str, route: str, body: object = None, token: str | None = None) -> tuple[int, object]:
+    return request(method, API + route, body, token)
+
+
+def error_code(payload: object) -> str | None:
+    if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+        return payload["error"].get("code")
+    return None
+
+
+def data_of(payload: object) -> dict:
+    if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+        return payload["data"]
+    return {}
+
+
+def login(username: str, password: str) -> tuple[int, object]:
+    return api("POST", "/auth/login", {"username": username, "password": password})
+
+
+def token_for(username: str, password: str = "Password#123") -> str:
+    status, payload = login(username, password)
+    if status != 200:
+        raise RuntimeError(f"login failed for {username}: {status} {payload}")
+    data = data_of(payload)
+    return data["access_token"]
+
+
+def wait_for_health() -> None:
+    deadline = time.time() + WAIT_SECONDS
+    last = None
+    while time.time() < deadline:
+        try:
+            status, payload = api("GET", "/health")
+            if status == 200 and isinstance(payload, dict) and data_of(payload).get("healthy") is True:
+                return
+            last = (status, payload)
+        except Exception as exc:  # transitory while SurrealDB starts
+            last = str(exc)
+        time.sleep(0.5)
+    raise RuntimeError(f"service did not become healthy within {WAIT_SECONDS}s: {last}")
+
+
+def main() -> int:
+    run = uuid.uuid4().hex[:6]
+    wait_for_health()
+
+    # ------------------------------------------------------------------ public/auth
+    section("Public health and authentication")
+    status, payload = api("GET", "/health")
+    check(status == 200 and data_of(payload).get("healthy") is True, "GET /health is public and healthy", payload)
+
+    status, payload = api("POST", "/auth/login", {"username": "alice"})
+    check(status == 400 and error_code(payload) == "missing_credentials", "login rejects missing password with 400", payload)
+    status, payload = api("POST", "/auth/login", {"username": "alice", "password": "wrong"})
+    check(status == 401 and error_code(payload) == "invalid_credentials", "login rejects wrong password with 401", payload)
+    status, payload = api("POST", "/auth/login", {"username": "nobody", "password": "Password#123"})
+    check(status == 401 and error_code(payload) == "invalid_credentials", "login rejects unknown user with 401", payload)
+
+    status, payload = login("alice", "Password#123")
+    check(status == 200, "alice can log in", payload)
+    a1 = data_of(payload).get("access_token", "")
+    r1 = data_of(payload).get("refresh_token", "")
+    check(a1.startswith("sat_") and r1.startswith("srt_") and data_of(payload).get("expires_in") == 900,
+          "login returns opaque access/refresh tokens and 900s TTL", payload)
+
+    status, payload = api("GET", "/auth/me")
+    check(status == 401 and error_code(payload) == "unauthorized", "protected route rejects missing token", payload)
+    status, payload = api("GET", "/auth/me", token=a1)
+    ctx = data_of(payload).get("context", {})
+    check(status == 200 and ctx.get("username") == "alice" and ctx.get("tenant_slug") == "acme"
+          and ctx.get("user_node") == "node:u_alice" and ctx.get("platform_admin") is False,
+          "X-Access-Token resolves alice's context", payload)
+    status, payload = request("GET", API + "/auth/me", headers={"Authorization": f"Token {a1}"})
+    check(status == 200 and data_of(payload).get("context", {}).get("username") == "alice",
+          "Authorization: Token fallback is accepted", payload)
+
+    # Refresh rotation, old access revocation, reuse detection -> all sessions revoked.
+    status, payload = api("POST", "/auth/refresh", {"refresh_token": r1})
+    check(status == 200, "refresh token rotates successfully", payload)
+    a2 = data_of(payload).get("access_token", "")
+    r2 = data_of(payload).get("refresh_token", "")
+    check(a2 != a1 and r2 != r1, "refresh issues a new access + refresh token pair", payload)
+    status, payload = api("GET", "/auth/me", token=a2)
+    check(status == 200, "new access token works after refresh", payload)
+    status, payload = api("GET", "/auth/me", token=a1)
+    check(status == 401, "old access token is rejected after rotation", payload)
+    status, payload = api("POST", "/auth/refresh", {"refresh_token": r1})
+    check(status == 401 and error_code(payload) == "refresh_token_reuse", "reusing rotated refresh token returns refresh_token_reuse", payload)
+    status, payload = api("GET", "/auth/me", token=a2)
+    check(status == 401, "refresh reuse revokes the whole token family", payload)
+
+    # Login cycle for later tests.
+    status, payload = login("alice", "Password#123")
+    alice_sess = data_of(payload)
+    alice = alice_sess["access_token"]
+    alice_refresh = alice_sess["refresh_token"]
+
+    # Logout current session.
+    status, payload = api("POST", "/auth/logout", {}, token=alice)
+    check(status == 200 and data_of(payload).get("logged_out") is True
+          and data_of(payload).get("scope") == "current"
+          and data_of(payload).get("revoked_sessions") == 1,
+          "logout revokes current session", payload)
+    status, payload = api("GET", "/auth/me", token=alice)
+    check(status == 401, "access token is rejected immediately after logout", payload)
+    status, payload = api("POST", "/auth/refresh", {"refresh_token": alice_refresh})
+    check(status == 401 and error_code(payload) == "invalid_refresh_token", "refresh token is revoked after logout", payload)
+
+    # Logout all sessions.
+    a_one = token_for("alice")
+    status, payload = login("alice", "Password#123")
+    a_two = data_of(payload)["access_token"]
+    status, payload = api("POST", "/auth/logout", {"all": True}, token=a_one)
+    check(status == 200 and data_of(payload).get("scope") == "all"
+          and data_of(payload).get("revoked_sessions", 0) >= 2,
+          "logout {\"all\": true} revokes every active session", payload)
+    check(api("GET", "/auth/me", token=a_one)[0] == 401 and api("GET", "/auth/me", token=a_two)[0] == 401,
+          "all sessions are rejected after logout-all")
+
+    alice = token_for("alice")
+    bob = token_for("bob")
+    carol = token_for("carol")
+    grace = token_for("grace")
+    dave = token_for("dave")
+    eve = token_for("eve")
+    superadmin = token_for("superadmin", "SuperAdmin#123")
+
+    # ------------------------------------------------------------------ NGAC checks
+    section("NGAC decisions (allow, prohibition, PC coverage, isolation)")
+
+    def ngac_check(token: str, obj: str, op: str = "read", user: str | None = None) -> tuple[int, object]:
+        body: dict[str, object] = {"op": op, "object": obj}
+        if user is not None:
+            body["user"] = user
+        return api("POST", "/ngac/check", body, token)
+
+    cases = [
+        ("alice reads Acme handbook", alice, "node:obj_acme_handbook", "read", True, "allowed"),
+        ("alice cannot delete Acme handbook", alice, "node:obj_acme_handbook", "delete", False, "no_association"),
+        ("alice is blocked by missing restricted PC", alice, "node:obj_acme_restricted", "read", False, "pc_not_covered"),
+        ("alice (finance) reads Acme salary", alice, "node:obj_acme_salary", "read", True, "allowed"),
+        ("alice (finance) writes Acme salary", alice, "node:obj_acme_salary", "write", True, "allowed"),
+        ("alice is isolated from Globex runbook", alice, "node:obj_globex_runbook", "read", False, "no_association"),
+        ("alice reads group shared resource", alice, "node:obj_nova_shared", "read", True, "allowed"),
+        ("bob read is blocked by permanent prohibition", bob, "node:obj_acme_handbook", "read", False, "prohibition"),
+        ("bob write is blocked by finite prohibition", bob, "node:obj_acme_handbook", "write", False, "prohibition"),
+        ("bob's expired salary association is not effective", bob, "node:obj_acme_salary", "read", False, "no_association"),
+        ("carol (tenant admin) reads restricted branch", carol, "node:obj_acme_restricted", "read", True, "allowed"),
+        ("carol is isolated from Globex", carol, "node:obj_globex_runbook", "read", False, "no_association"),
+        ("grace (group admin) reads Acme salary cross-tenant", grace, "node:obj_acme_salary", "read", True, "allowed"),
+        ("grace has read-only on Acme salary", grace, "node:obj_acme_salary", "write", False, "no_association"),
+        ("grace reads Globex salary cross-tenant", grace, "node:obj_globex_salary", "read", True, "allowed"),
+        ("grace has no access to Acme restricted", grace, "node:obj_acme_restricted", "read", False, "no_association"),
+        ("superadmin reads Acme handbook cross-tenant", superadmin, "node:obj_acme_handbook", "read", True, "allowed"),
+        ("superadmin reads Globex salary cross-tenant", superadmin, "node:obj_globex_salary", "read", True, "allowed"),
+        ("superadmin deletes Globex salary cross-tenant", superadmin, "node:obj_globex_salary", "delete", True, "allowed"),
+        ("dave (Globex) reads Globex runbook", dave, "node:obj_globex_runbook", "read", True, "allowed"),
+        ("dave is isolated from Acme handbook", dave, "node:obj_acme_handbook", "read", False, "no_association"),
+        ("dave reads group shared resource", dave, "node:obj_nova_shared", "read", True, "allowed"),
+        ("eve (Globex admin) reads Globex salary", eve, "node:obj_globex_salary", "read", True, "allowed"),
+    ]
+    for label, tok, obj, op, want_allowed, want_reason in cases:
+        status, payload = ngac_check(tok, obj, op)
+        data = data_of(payload)
+        check(status == 200 and data.get("allowed") is want_allowed and data.get("reason") == want_reason,
+              label, payload)
+
+    status, payload = ngac_check(alice, "node:obj_acme_handbook", "destroy")
+    check(status == 400 and error_code(payload) == "invalid_op", "check rejects unknown op with 400", payload)
+    status, payload = ngac_check(alice, "node:does_not_exist")
+    check(status == 404 and error_code(payload) == "node_not_found", "check returns 404 for unknown object", payload)
+    status, payload = ngac_check(alice, "node:obj_acme_handbook", "read", user="bob")
+    check(status == 403, "non-admin cannot evaluate another user", payload)
+    status, payload = ngac_check(carol, "node:obj_acme_restricted", "read", user="alice")
+    check(status == 200 and data_of(payload).get("allowed") is False
+          and data_of(payload).get("reason") == "pc_not_covered",
+          "tenant admin can evaluate another user in own tenant", payload)
+
+    # ------------------------------------------------------------------ explain/audit
+    section("NGAC explain and graph audit")
+
+    def explain(token: str, obj: str, op: str = "read", user: str | None = None) -> tuple[int, object]:
+        body: dict[str, object] = {"op": op, "object": obj}
+        if user is not None:
+            body["user"] = user
+        return api("POST", "/ngac/explain", body, token)
+
+    status, payload = explain(carol, "node:obj_acme_restricted", "read", "alice")
+    data = data_of(payload)
+    blocking = data.get("blocking_points", [])
+    check(status == 200 and data.get("allowed") is False and data.get("reason") == "pc_not_covered"
+          and "node:pc_acme_restricted" in data.get("missing_pcs", [])
+          and any(b.get("type") == "policy_class_not_covered" and b.get("pc") == "node:pc_acme_restricted" for b in blocking),
+          "explain pinpoints the uncovered restricted PC as blocking point", payload)
+
+    status, payload = explain(carol, "node:obj_acme_handbook", "read", "bob")
+    data = data_of(payload)
+    check(status == 200 and data.get("reason") == "prohibition"
+          and any(b.get("type") == "prohibition" for b in data.get("blocking_points", []))
+          and len(data.get("prohibition", {}).get("active", [])) >= 1,
+          "explain identifies active prohibition blocking point for bob", payload)
+
+    status, payload = explain(carol, "node:obj_acme_handbook", "write", "bob")
+    data = data_of(payload)
+    active_prohib = data.get("prohibition", {}).get("active", [])
+    check(status == 200 and data.get("reason") == "prohibition"
+          and any(p.get("until") is not None and "write" in p.get("ops", []) for p in active_prohib),
+          "explain exposes finite prohibition evidence with expiry", payload)
+
+    status, payload = explain(carol, "node:obj_acme_salary", "read", "bob")
+    data = data_of(payload)
+    expired = data.get("association", {}).get("expired", [])
+    check(status == 200 and data.get("allowed") is False and data.get("reason") == "no_association"
+          and len(expired) >= 1
+          and any(b.get("type") == "no_association" for b in data.get("blocking_points", [])),
+          "explain shows expired association evidence but no active allow", payload)
+
+    status, payload = explain(carol, "node:obj_acme_handbook", "read", "alice")
+    data = data_of(payload)
+    check(status == 200 and data.get("allowed") is True and data.get("reason") == "allowed"
+          and data.get("blocking_points") == [] and len(data.get("association", {}).get("active", [])) >= 1,
+          "explain returns allow with active association evidence and no blockers", payload)
+
+    status, payload = explain(grace, "node:obj_acme_salary", "read", "alice")
+    check(status == 200 and data_of(payload).get("allowed") is True, "group admin can audit tenant decisions", payload)
+    status, payload = explain(alice, "node:obj_acme_handbook", "read")
+    check(status == 403 and error_code(payload) == "forbidden", "regular user cannot call explain", payload)
+
+    # Full graph retrieval with different scopes.
+    status, payload = api("GET", "/ngac/graph?tenant=acme", token=carol)
+    data = data_of(payload)
+    check(status == 200 and data.get("scope", {}).get("type") == "tenant"
+          and data.get("scope", {}).get("tenant_slug") == "acme"
+          and data.get("counts", {}).get("nodes", 0) >= 20
+          and len(data.get("assign", [])) > 0 and len(data.get("assoc", [])) > 0 and len(data.get("prohibit", [])) > 0,
+          "tenant admin retrieves full Acme NGAC graph", payload)
+    status, payload = api("GET", "/ngac/graph?tenant=globex", token=grace)
+    check(status == 200 and data_of(payload).get("scope", {}).get("tenant_slug") == "globex",
+          "group admin retrieves tenant-scoped Globex graph", payload)
+    status, payload = api("GET", "/ngac/graph", token=grace)
+    check(status == 200 and data_of(payload).get("scope", {}).get("type") == "group"
+          and data_of(payload).get("scope", {}).get("group") == "group:nova"
+          and data_of(payload).get("counts", {}).get("scope_nodes", 0) >= 4,
+          "group admin without tenant gets group-scoped graph", payload)
+    status, payload = api("GET", "/ngac/graph", token=superadmin)
+    data = data_of(payload)
+    node_ids = {n.get("id") for n in data.get("nodes", [])}
+    check(status == 200 and data.get("scope", {}).get("type") == "all"
+          and "node:obj_acme_handbook" in node_ids and "node:obj_globex_salary" in node_ids
+          and data.get("counts", {}).get("nodes", 0) >= 24,
+          "platform superadmin gets entire cross-tenant NGAC graph", payload)
+    status, payload = api("GET", "/ngac/graph", token=alice)
+    check(status == 403, "regular user cannot retrieve NGAC graph", payload)
+    status, payload = api("GET", "/ngac/graph?tenant=globex", token=carol)
+    check(status == 403, "Acme tenant admin cannot audit Globex graph", payload)
+    status, payload = api("GET", "/ngac/graph?tenant=missing", token=superadmin)
+    check(status == 404 and error_code(payload) == "tenant_not_found", "unknown tenant graph returns 404", payload)
+
+    # ------------------------------------------------------------------ node CRUD
+    section("NGAC node CRUD")
+    node_key = f"ua_e2e_{run}"
+    status, payload = api("POST", "/ngac/nodes", {"kind": "ua", "id": node_key, "name": "E2E UA", "attrs": {"run": run}}, carol)
+    data = data_of(payload)
+    check(status == 201 and data.get("id") == f"node:{node_key}" and data.get("tenant") == "tenant:acme"
+          and data.get("group") == "group:nova" and data.get("attrs", {}).get("run") == run,
+          "tenant admin creates a UA node (stacked under tenant)", payload)
+    status, payload = api("GET", f"/ngac/nodes/{node_key}", token=carol)
+    check(status == 200 and data_of(payload).get("name") == "E2E UA", "tenant admin reads node", payload)
+    status, payload = api("GET", f"/ngac/nodes/{node_key}", token=alice)
+    check(status == 403, "regular user cannot read policy node directly", payload)
+    status, payload = api("PATCH", f"/ngac/nodes/{node_key}", {"name": "E2E UA v2", "attrs": {"updated": True}}, carol)
+    data = data_of(payload)
+    check(status == 200 and data.get("name") == "E2E UA v2" and data.get("attrs", {}).get("updated") is True,
+          "tenant admin patches node name/attrs", payload)
+    status, payload = api("POST", "/ngac/nodes", {"kind": "ua", "id": node_key}, carol)
+    check(status == 409 and error_code(payload) == "node_exists", "duplicate node returns 409", payload)
+    status, payload = api("POST", "/ngac/nodes", {"kind": "bogus", "id": f"x_{run}"}, carol)
+    check(status == 400 and error_code(payload) == "invalid_kind", "invalid node kind returns 400", payload)
+    status, payload = api("POST", "/ngac/nodes", {"kind": "ua", "id": f"ua_denied_{run}"}, alice)
+    check(status == 403, "regular member cannot create policy nodes", payload)
+    status, payload = api("GET", "/ngac/nodes/does_not_exist", token=carol)
+    check(status == 404 and error_code(payload) == "node_not_found", "unknown node returns 404", payload)
+    status, payload = api("DELETE", "/ngac/nodes/ua_platform_superadmin", token=superadmin)
+    check(status == 409 and error_code(payload) == "protected_node", "platform bootstrap node is protected from delete", payload)
+
+    # ------------------------------------------------------------------ edge CRUD
+    section("NGAC ASSIGN / ASSOC / PROHIBIT CRUD (indefinite + finite)")
+
+    status, payload = api("POST", "/ngac/assign", {"in": f"node:{node_key}", "out": "node:pc_acme", "reason": "e2e"}, carol)
+    assign_id = data_of(payload).get("id")
+    check(status == 201 and isinstance(assign_id, str) and data_of(payload).get("until") is None,
+          "tenant admin creates permanent ASSIGN edge", payload)
+    status, payload = api("POST", "/ngac/assign", {"in": f"node:{node_key}", "out": "node:pc_acme"}, carol)
+    check(status == 409 and error_code(payload) == "edge_exists", "duplicate ASSIGN edge returns 409", payload)
+    status, payload = api("POST", "/ngac/assign", {"in": f"node:{node_key}", "out": "node:pc_acme", "until": "2020-01-01T00:00:00Z"}, carol)
+    check(status == 400 and error_code(payload) == "invalid_until", "past until is rejected with 400", payload)
+    status, payload = api("POST", "/ngac/assign", {"in": "node:u_alice", "out": "node:pc_acme"}, carol)
+    check(status == 400 and error_code(payload) == "invalid_assign_pair", "invalid ASSIGN pair is rejected", payload)
+    status, payload = api("DELETE", f"/ngac/assign/{assign_id.split(':')[1]}", token=carol)
+    check(status == 200 and data_of(payload).get("deleted") is True, "tenant admin deletes ASSIGN edge", payload)
+    status, payload = api("DELETE", f"/ngac/assign/{assign_id.split(':')[1]}", token=carol)
+    check(status == 404 and error_code(payload) == "edge_not_found", "deleting missing ASSIGN edge returns 404", payload)
+
+    status, payload = api("POST", "/ngac/assoc", {"in": f"node:{node_key}", "out": "node:oa_acme_docs", "ops": ["read"], "until": "+1d", "reason": "e2e finite"}, carol)
+    assoc_id = data_of(payload).get("id")
+    check(status == 201 and isinstance(assoc_id, str) and data_of(payload).get("until") is not None
+          and data_of(payload).get("ops") == ["read"],
+          "tenant admin creates finite ASSOC edge (+1d)", payload)
+    status, payload = api("POST", "/ngac/assoc", {"in": f"node:{node_key}", "out": "node:oa_acme_docs", "ops": ["write"]}, carol)
+    check(status == 409 and error_code(payload) == "edge_exists", "duplicate ASSOC edge returns 409", payload)
+    status, payload = api("POST", "/ngac/assoc", {"in": f"node:{node_key}", "out": "node:obj_acme_handbook", "ops": ["read"]}, carol)
+    check(status == 400 and error_code(payload) == "invalid_assoc_pair", "ASSOC UA->object is rejected", payload)
+    status, payload = api("POST", "/ngac/assoc", {"in": f"node:{node_key}", "out": "node:oa_acme_docs", "ops": ["read"], "until": "not-a-date"}, carol)
+    check(status == 400 and error_code(payload) == "invalid_until", "invalid until format is rejected with 400", payload)
+    status, payload = api("DELETE", f"/ngac/assoc/{assoc_id.split(':')[1]}", token=carol)
+    check(status == 200 and data_of(payload).get("deleted") is True, "tenant admin deletes ASSOC edge", payload)
+
+    status, payload = api("POST", "/ngac/assoc", {"in": f"node:{node_key}", "out": "node:oa_acme_docs", "ops": ["read"]}, carol)
+    assoc_perm_id = data_of(payload).get("id")
+    check(status == 201 and data_of(payload).get("until") is None, "tenant admin creates indefinite ASSOC edge", payload)
+    if isinstance(assoc_perm_id, str):
+        api("DELETE", f"/ngac/assoc/{assoc_perm_id.split(':')[1]}", token=carol)
+
+    status, payload = api("POST", "/ngac/prohibit", {"in": f"node:{node_key}", "out": "node:obj_acme_handbook", "ops": ["write"], "reason": "e2e permanent"}, carol)
+    prohibit_id = data_of(payload).get("id")
+    check(status == 201 and isinstance(prohibit_id, str) and data_of(payload).get("until") is None,
+          "tenant admin creates indefinite PROHIBIT edge", payload)
+    status, payload = api("POST", "/ngac/prohibit", {"in": f"node:{node_key}", "out": "node:obj_acme_handbook", "ops": ["write"]}, carol)
+    check(status == 409 and error_code(payload) == "edge_exists", "duplicate PROHIBIT edge returns 409", payload)
+    status, payload = api("DELETE", f"/ngac/prohibit/{prohibit_id.split(':')[1]}", token=carol)
+    check(status == 200 and data_of(payload).get("deleted") is True, "tenant admin deletes PROHIBIT edge", payload)
+
+    status, payload = api("POST", "/ngac/prohibit", {"in": f"node:{node_key}", "out": "node:oa_acme_docs", "ops": ["read"], "until": "+2h"}, carol)
+    prohibit_fin_id = data_of(payload).get("id")
+    check(status == 201 and data_of(payload).get("until") is not None, "tenant admin creates finite PROHIBIT edge (+2h)", payload)
+    if isinstance(prohibit_fin_id, str):
+        api("DELETE", f"/ngac/prohibit/{prohibit_fin_id.split(':')[1]}", token=carol)
+
+    # Node with edges cannot be deleted; after cleanup it can.
+    status, payload = api("POST", "/ngac/assign", {"in": f"node:{node_key}", "out": "node:pc_acme"}, carol)
+    temp_assign = data_of(payload).get("id")
+    status, payload = api("DELETE", f"/ngac/nodes/{node_key}", token=carol)
+    check(status == 409 and error_code(payload) == "node_in_use", "node referenced by edges cannot be deleted", payload)
+    if isinstance(temp_assign, str):
+        api("DELETE", f"/ngac/assign/{temp_assign.split(':')[1]}", token=carol)
+    status, payload = api("DELETE", f"/ngac/nodes/{node_key}", token=carol)
+    check(status == 200 and data_of(payload).get("deleted") is True, "node can be deleted after edges are removed", payload)
+    status, payload = api("GET", f"/ngac/nodes/{node_key}", token=carol)
+    check(status == 404, "deleted node is gone", payload)
+
+    # Cross-tenant edge configuration boundaries.
+    status, payload = api("POST", "/ngac/assign", {"in": "node:ua_acme_temp", "out": "node:pc_globex"}, carol)
+    check(status == 403 and error_code(payload) == "forbidden", "tenant admin cannot create cross-tenant edges", payload)
+
+    group_node = f"ua_group_e2e_{run}"
+    status, payload = api("POST", "/ngac/nodes", {"kind": "ua", "id": group_node, "name": "Group E2E UA", "group": "nova"}, grace)
+    check(status == 201 and data_of(payload).get("tenant") is None and data_of(payload).get("group") == "group:nova",
+          "group admin creates group-scoped UA node", payload)
+    status, payload = api("POST", "/ngac/assoc", {"in": f"node:{group_node}", "out": "node:oa_acme_salary", "ops": ["read"], "reason": "group partial cross-tenant"}, grace)
+    group_assoc = data_of(payload).get("id")
+    check(status == 201 and isinstance(group_assoc, str) and data_of(payload).get("group") == "group:nova",
+          "group admin configures partial cross-tenant ASSOC", payload)
+    if isinstance(group_assoc, str):
+        status, payload = api("DELETE", f"/ngac/assoc/{group_assoc.split(':')[1]}", token=grace)
+        check(status == 200, "group admin removes cross-tenant ASSOC", payload)
+    status, payload = api("DELETE", f"/ngac/nodes/{group_node}", token=grace)
+    check(status == 200, "group admin deletes unused group-scoped node", payload)
+
+    # ------------------------------------------------------------------ resources
+    section("Business resource CRUD + NGAC enforcement")
+
+    status, payload = api("POST", "/resources", {"title": f"E2E Doc {run}", "content": "v1", "oa": "node:oa_acme_docs", "tenant": "acme"}, carol)
+    data = data_of(payload)
+    res_id = data.get("resource", {}).get("id")
+    res_node = data.get("resource", {}).get("node")
+    check(status == 201 and isinstance(res_id, str) and isinstance(res_node, str)
+          and res_node.startswith("node:obj_") and "`" not in res_node
+          and data.get("node", {}).get("kind") == "object",
+          "tenant admin creates resource with paired object node (clean id)", payload)
+    status, payload = api("GET", f"/resources/{res_id}", token=carol)
+    check(status == 200 and data_of(payload).get("title") == f"E2E Doc {run}", "tenant admin reads created resource", payload)
+    status, payload = api("GET", f"/resources/{res_id}", token=alice)
+    check(status == 200, "alice (member) can read resource under docs OA", payload)
+    status, payload = api("GET", f"/resources/{res_id}", token=bob)
+    check(status == 403 and error_code(payload) == "forbidden"
+          and isinstance(payload, dict) and payload.get("error", {}).get("details", {}).get("reason") == "prohibition",
+          "bob is denied resource read with prohibition reason", payload)
+    status, payload = api("PATCH", f"/resources/{res_id}", {"title": f"E2E Doc {run} v2", "content": "v2"}, carol)
+    check(status == 200 and data_of(payload).get("title", "").endswith("v2") and data_of(payload).get("content") == "v2",
+          "tenant admin updates resource", payload)
+    status, payload = api("PATCH", f"/resources/{res_id}", {"content": "bob was here"}, bob)
+    check(status == 403 and isinstance(payload, dict) and payload.get("error", {}).get("details", {}).get("reason") == "prohibition",
+          "bob is denied resource write by prohibition", payload)
+    status, payload = api("DELETE", f"/resources/{res_id}", token=alice)
+    check(status == 403 and isinstance(payload, dict) and payload.get("error", {}).get("details", {}).get("reason") == "no_association",
+          "alice (member) has no delete permission on resource", payload)
+    status, payload = api("GET", "/resources", token=carol)
+    ids = [r.get("id") for r in data_of(payload).get("resources", [])]
+    check(status == 200 and res_id in ids, "resource appears in tenant admin list", payload)
+    status, payload = api("GET", "/resources", token=alice)
+    ids = [r.get("id") for r in data_of(payload).get("resources", [])]
+    check(status == 200 and res_id in ids and "resource:res_acme_handbook" in ids
+          and "resource:res_acme_restricted" not in ids and "resource:res_globex_salary" not in ids,
+          "alice's resource list is NGAC-filtered", payload)
+    status, payload = api("DELETE", f"/resources/{res_id}", token=carol)
+    check(status == 200 and data_of(payload).get("deleted") is True, "tenant admin deletes resource", payload)
+    status, payload = api("GET", f"/resources/{res_id}", token=carol)
+    check(status == 404 and error_code(payload) == "resource_not_found", "deleted resource returns 404", payload)
+    status, payload = api("GET", f"/ngac/nodes/{res_node.split(':')[1]}", token=carol)
+    check(status == 404, "resource delete also removes paired object node", payload)
+
+    status, payload = api("POST", "/resources", {"title": "bad oa", "oa": "node:obj_acme_handbook"}, carol)
+    check(status == 400 and error_code(payload) == "oa_required", "resource creation requires an OA node", payload)
+    status, payload = api("POST", "/resources", {"title": "missing oa"}, carol)
+    check(status == 404 and error_code(payload) == "node_not_found", "resource creation rejects unknown OA", payload)
+
+    # Member with write on docs can create; object delete permission still absent.
+    status, payload = api("POST", "/resources", {"title": f"Alice Doc {run}", "oa": "node:oa_acme_docs"}, alice)
+    alice_res = data_of(payload).get("resource", {}).get("id")
+    check(status == 201 and isinstance(alice_res, str), "alice can create resource in OA where she has write", payload)
+    if isinstance(alice_res, str):
+        check(api("DELETE", f"/resources/{alice_res}", token=alice)[0] == 403, "alice still cannot delete her resource")
+        status, payload = api("DELETE", f"/resources/{alice_res}", token=carol)
+        check(status == 200, "tenant admin can clean up alice's resource", payload)
+
+    status, payload = api("POST", "/resources", {"title": f"Globex E2E {run}", "oa": "node:oa_globex_general"}, eve)
+    globex_res = data_of(payload).get("resource", {}).get("id")
+    check(status == 201 and isinstance(globex_res, str), "Globex admin creates resource in own tenant", payload)
+    if isinstance(globex_res, str):
+        check(api("GET", f"/resources/{globex_res}", token=dave)[0] == 200, "Globex member reads Globex general resource")
+        check(api("GET", f"/resources/{globex_res}", token=carol)[0] == 403, "Acme tenant admin cannot read Globex resource")
+        status, payload = api("GET", "/resources", token=carol)
+        ids = [r.get("id") for r in data_of(payload).get("resources", [])]
+        check(globex_res not in ids, "Globex resource does not leak into Acme list")
+        check(api("DELETE", f"/resources/{globex_res}", token=eve)[0] == 200, "Globex admin cleans up resource")
+
+    # Shared group resource and list scoping.
+    check(api("GET", "/resources/res_nova_shared", token=alice)[0] == 200, "Acme user reads group shared resource")
+    check(api("GET", "/resources/res_nova_shared", token=dave)[0] == 200, "Globex user reads group shared resource")
+    check(api("GET", "/resources/res_nova_shared", token=grace)[0] == 200, "group admin reads group shared resource")
+    status, payload = api("GET", "/resources", token=grace)
+    ids = [r.get("id") for r in data_of(payload).get("resources", [])]
+    check(status == 200 and "resource:res_nova_shared" in ids
+          and "resource:res_acme_handbook" not in ids and "resource:res_globex_salary" not in ids,
+          "group admin resource list is scoped to group-owned resources", payload)
+    status, payload = api("GET", "/resources", token=superadmin)
+    ids = [r.get("id") for r in data_of(payload).get("resources", [])]
+    check(status == 200 and {"resource:res_acme_handbook", "resource:res_acme_restricted",
+                             "resource:res_globex_salary", "resource:res_nova_shared"}.issubset(set(ids)),
+          "platform superadmin resource list spans all tenants", payload)
+
+    # ------------------------------------------------------------------ admin provisioning
+    section("Administration, tenant/group provisioning and admin boundaries")
+
+    group_slug = f"e2e_grp_{run}"
+    status, payload = api("POST", "/admin/groups", {"slug": group_slug, "name": "E2E Group"}, superadmin)
+    bnodes = data_of(payload).get("bootstrap_nodes", [])
+    check(status == 201 and data_of(payload).get("group", {}).get("id") == f"group:{group_slug}"
+          and f"node:pc_group_{group_slug}" in bnodes and f"node:ua_group_{group_slug}_admin" in bnodes,
+          "platform superadmin creates a group with bootstrap NGAC nodes", payload)
+    status, payload = api("POST", "/admin/groups", {"slug": group_slug}, superadmin)
+    check(status == 409 and error_code(payload) == "group_exists", "duplicate group returns 409", payload)
+    status, payload = api("POST", "/admin/groups", {"slug": f"bad_{run}"}, carol)
+    check(status == 403, "tenant admin cannot create groups", payload)
+    status, payload = api("POST", "/admin/groups", {"slug": "Bad Slug!"}, superadmin)
+    check(status == 400 and error_code(payload) == "invalid_slug", "invalid group slug returns 400", payload)
+
+    tenant_slug = f"e2e_ten_{run}"
+    status, payload = api("POST", "/admin/tenants", {"slug": tenant_slug, "name": "E2E Tenant", "group": group_slug}, superadmin)
+    data = data_of(payload)
+    bnodes = data.get("bootstrap_nodes", [])
+    check(status == 201 and data.get("tenant", {}).get("group") == f"group:{group_slug}"
+          and f"node:ua_{tenant_slug}_admin" in bnodes and f"node:oa_{tenant_slug}_root" in bnodes,
+          "platform superadmin creates a tenant with bootstrap policy nodes", payload)
+    status, payload = api("POST", "/admin/tenants", {"slug": tenant_slug}, superadmin)
+    check(status == 409 and error_code(payload) == "tenant_exists", "duplicate tenant returns 409", payload)
+    status, payload = api("POST", "/admin/tenants", {"slug": f"e2e_deny_{run}"}, carol)
+    check(status == 403, "tenant admin cannot create tenants", payload)
+
+    status, payload = api("GET", "/admin/tenants", token=superadmin)
+    tids = [t.get("id") for t in data_of(payload).get("tenants", [])]
+    check(status == 200 and {f"tenant:{tenant_slug}", "tenant:acme", "tenant:globex"}.issubset(set(tids)),
+          "superadmin lists tenants across all groups", payload)
+    status, payload = api("GET", "/admin/tenants", token=carol)
+    tids = [t.get("id") for t in data_of(payload).get("tenants", [])]
+    check(status == 200 and tids == ["tenant:acme"], "tenant admin lists only own tenant", payload)
+    status, payload = api("GET", "/admin/tenants", token=eve)
+    tids = [t.get("id") for t in data_of(payload).get("tenants", [])]
+    check(status == 200 and tids == ["tenant:globex"], "Globex admin lists only own tenant", payload)
+    status, payload = api("GET", "/admin/tenants", token=grace)
+    tids = [t.get("id") for t in data_of(payload).get("tenants", [])]
+    check(status == 200 and "tenant:acme" in tids and "tenant:globex" in tids and f"tenant:{tenant_slug}" not in tids,
+          "group admin lists tenants of own group only", payload)
+
+    new_user = f"e2e_user_{run}"
+    status, payload = api("POST", "/admin/users", {
+        "username": new_user, "password": "E2eUser#123", "name": "E2E Admin",
+        "tenant": tenant_slug, "uas": [f"node:ua_{tenant_slug}_admin"],
+    }, superadmin)
+    data = data_of(payload)
+    check(status == 201 and data.get("username") == new_user and data.get("tenant") == f"tenant:{tenant_slug}"
+          and data.get("node") == f"node:u_{new_user}" and data.get("uas") == [f"node:ua_{tenant_slug}_admin"],
+          "superadmin provisions tenant admin user with UA assignment", payload)
+    status, payload = api("POST", "/admin/users", {
+        "username": new_user, "password": "E2eUser#123", "tenant": tenant_slug, "uas": [f"node:ua_{tenant_slug}_admin"],
+    }, superadmin)
+    check(status == 409 and error_code(payload) == "username_exists", "duplicate username returns 409", payload)
+
+    status, payload = login(new_user, "E2eUser#123")
+    check(status == 200, "provisioned tenant admin can log in", payload)
+    new_user_token = data_of(payload).get("access_token", "")
+    status, payload = api("GET", "/auth/me", token=new_user_token)
+    ctx = data_of(payload).get("context", {})
+    check(status == 200 and ctx.get("tenant_slug") == tenant_slug and ctx.get("platform_admin") is False,
+          "provisioned user context is bound to new tenant", payload)
+
+    status, payload = api("POST", "/resources", {"title": "New Tenant Root Doc", "oa": f"node:oa_{tenant_slug}_root"}, new_user_token)
+    new_res = data_of(payload).get("resource", {}).get("id")
+    check(status == 201 and isinstance(new_res, str), "new tenant admin can create resource in own root OA", payload)
+    if isinstance(new_res, str):
+        check(api("GET", f"/resources/{new_res}", token=new_user_token)[0] == 200, "new tenant admin can read own resource")
+        check(api("GET", f"/resources/{new_res}", token=superadmin)[0] == 200
+              and api("GET", f"/resources/{new_res}", token=carol)[0] == 403,
+              "superadmin reads new tenant resource while Acme admin is denied")
+        check(api("DELETE", f"/resources/{new_res}", token=new_user_token)[0] == 200, "new tenant admin deletes own resource")
+
+    # Tenant admin may provision own users; cross-tenant provisioning is forbidden.
+    own_user = f"e2e_member_{run}"
+    status, payload = api("POST", "/admin/users", {
+        "username": own_user, "password": "E2eUser#123", "name": "E2E Member",
+        "tenant": tenant_slug, "uas": [f"node:ua_{tenant_slug}_member"],
+    }, new_user_token)
+    check(status == 201 and data_of(payload).get("tenant") == f"tenant:{tenant_slug}",
+          "tenant admin can provision a member in own tenant", payload)
+    status, payload = api("POST", "/admin/users", {
+        "username": f"e2e_bad_{run}", "password": "E2eUser#123", "tenant": "globex",
+        "uas": ["node:ua_globex_member"],
+    }, carol)
+    check(status == 403, "tenant admin cannot provision users into another tenant", payload)
+    status, payload = api("POST", "/admin/users", {
+        "username": f"e2e_bad2_{run}", "password": "E2eUser#123", "tenant": "acme",
+        "uas": ["node:ua_missing"],
+    }, carol)
+    check(status == 404 and error_code(payload) == "node_not_found", "user provisioning validates UA targets", payload)
+
+    # Superadmin cross-tenant resource/node management.
+    status, payload = api("POST", "/ngac/nodes", {"kind": "ua", "id": f"ua_super_{run}", "tenant": "globex", "name": "Super Created"}, superadmin)
+    super_node = f"node:ua_super_{run}"
+    check(status == 201 and data_of(payload).get("tenant") == "tenant:globex", "superadmin can create nodes in any tenant", payload)
+    if status == 201:
+        check(api("DELETE", f"/ngac/nodes/ua_super_{run}", token=superadmin)[0] == 200, "superadmin can delete cross-tenant node")
+
+    status, payload = api("POST", "/admin/sessions/purge", {}, carol)
+    check(status == 403, "non-platform user cannot purge sessions", payload)
+    status, payload = api("POST", "/admin/sessions/purge", {}, superadmin)
+    check(status == 200 and isinstance(data_of(payload).get("deleted"), int), "superadmin can purge revoked/expired sessions", payload)
+
+    # ------------------------------------------------------------------ summary
+    print(f"\n==== RESULT: {PASSED} passed, {FAILED} failed ====")
+    return 0 if FAILED == 0 else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:  # surface unexpected harness errors as failures
+        print(f"\nFATAL: {type(exc).__name__}: {exc}", file=sys.stderr)
+        sys.exit(2)
