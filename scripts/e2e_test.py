@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""End-to-end verification for the SurrealDB 4.0 NGAC + custom auth scaffold.
+"""End-to-end verification for SurrealDB 4.0 NGAC + native RECORD access.
+
+Business requests use native Bearer JWTs obtained from SurrealDB /signin. Refresh
+rotation, revoke and invalidate are covered separately by frontend/scripts/sdk-smoke.mjs.
 
 Uses only the Python standard library. Run after starting SurrealDB and importing the
 framework + example seed files:
@@ -23,7 +26,10 @@ import urllib.request
 import uuid
 
 BASE = os.environ.get("SURREAL_URL", "http://127.0.0.1:18000").rstrip("/")
-API = os.environ.get("API_PREFIX", "/api/ngac/main").rstrip("/")
+NS = os.environ.get("SURREAL_NS", "ngac")
+DB = os.environ.get("SURREAL_DB", "main")
+ACCESS = os.environ.get("SURREAL_ACCESS", "app_user")
+API = os.environ.get("API_PREFIX", f"/api/{NS}/{DB}").rstrip("/")
 WAIT_SECONDS = int(os.environ.get("WAIT_SECONDS", "30"))
 
 PASSED = 0
@@ -56,7 +62,7 @@ def request(
 ) -> tuple[int, object]:
     hdr = {"Accept": "application/json"}
     if token is not None:
-        hdr["X-Access-Token"] = token
+        hdr["Authorization"] = f"Bearer {token}"
     if headers:
         hdr.update(headers)
     data = None
@@ -96,15 +102,32 @@ def data_of(payload: object) -> dict:
 
 
 def login(username: str, password: str) -> tuple[int, object]:
-    return api("POST", "/auth/login", {"username": username, "password": password})
+    return request("POST", "/signin", {
+        "ns": NS,
+        "db": DB,
+        "ac": ACCESS,
+        "username": username,
+        "password": password,
+    })
+
+
+def access_from_signin(payload: object) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    token = payload.get("token")
+    if isinstance(token, str):
+        return token
+    if isinstance(token, dict) and isinstance(token.get("access"), str):
+        return token["access"]
+    return ""
 
 
 def token_for(username: str, password: str = "Password#123") -> str:
     status, payload = login(username, password)
-    if status != 200:
-        raise RuntimeError(f"login failed for {username}: {status} {payload}")
-    data = data_of(payload)
-    return data["access_token"]
+    access = access_from_signin(payload)
+    if status != 200 or not access:
+        raise RuntimeError(f"native signin failed for {username}: {status} {payload}")
+    return access
 
 
 def wait_for_health() -> None:
@@ -126,24 +149,22 @@ def main() -> int:
     run = uuid.uuid4().hex[:6]
     wait_for_health()
 
-    # ------------------------------------------------------------------ public/auth
-    section("Public health and authentication")
+    # ------------------------------------------------------------------ public/native auth
+    section("Public health and native RECORD access")
     status, payload = api("GET", "/health")
     check(status == 200 and data_of(payload).get("healthy") is True, "GET /health is public and healthy", payload)
 
-    status, payload = api("POST", "/auth/login", {"username": "alice"})
-    check(status == 400 and error_code(payload) == "missing_credentials", "login rejects missing password with 400", payload)
-    status, payload = api("POST", "/auth/login", {"username": "alice", "password": "wrong"})
-    check(status == 401 and error_code(payload) == "invalid_credentials", "login rejects wrong password with 401", payload)
-    status, payload = api("POST", "/auth/login", {"username": "nobody", "password": "Password#123"})
-    check(status == 401 and error_code(payload) == "invalid_credentials", "login rejects unknown user with 401", payload)
+    status, payload = login("alice", "wrong")
+    check(status in (401, 404) and not access_from_signin(payload),
+          "native signin rejects a wrong password", payload)
+    status, payload = login("nobody", "Password#123")
+    check(status in (401, 404) and not access_from_signin(payload),
+          "native signin rejects an unknown user", payload)
 
     status, payload = login("alice", "Password#123")
-    check(status == 200, "alice can log in", payload)
-    a1 = data_of(payload).get("access_token", "")
-    r1 = data_of(payload).get("refresh_token", "")
-    check(a1.startswith("sat_") and r1.startswith("srt_") and data_of(payload).get("expires_in") == 900,
-          "login returns opaque access/refresh tokens and 900s TTL", payload)
+    a1 = access_from_signin(payload)
+    check(status == 200 and a1.count(".") == 2,
+          "native signin returns an access JWT for alice", payload)
 
     status, payload = api("GET", "/auth/me")
     check(status == 401 and error_code(payload) == "unauthorized", "protected route rejects missing token", payload)
@@ -151,53 +172,18 @@ def main() -> int:
     ctx = data_of(payload).get("context", {})
     check(status == 200 and ctx.get("username") == "alice" and ctx.get("tenant_slug") == "acme"
           and ctx.get("user_node") == "node:u_alice" and ctx.get("platform_admin") is False,
-          "X-Access-Token resolves alice's context", payload)
+          "native Bearer JWT resolves alice's context through $auth", payload)
+    check("auth_mode" not in ctx and "session_id" not in ctx and "session" not in data_of(payload),
+          "identity response has no application session or opaque-mode fields", payload)
+
+    status, payload = request("GET", API + "/auth/me", headers={"X-Access-Token": a1})
+    check(status == 401, "X-Access-Token is not an authentication fallback", payload)
     status, payload = request("GET", API + "/auth/me", headers={"Authorization": f"Token {a1}"})
-    check(status == 200 and data_of(payload).get("context", {}).get("username") == "alice",
-          "Authorization: Token fallback is accepted", payload)
+    check(status == 401, "Authorization: Token is not an authentication fallback", payload)
 
-    # Refresh rotation, old access revocation, reuse detection -> all sessions revoked.
-    status, payload = api("POST", "/auth/refresh", {"refresh_token": r1})
-    check(status == 200, "refresh token rotates successfully", payload)
-    a2 = data_of(payload).get("access_token", "")
-    r2 = data_of(payload).get("refresh_token", "")
-    check(a2 != a1 and r2 != r1, "refresh issues a new access + refresh token pair", payload)
-    status, payload = api("GET", "/auth/me", token=a2)
-    check(status == 200, "new access token works after refresh", payload)
-    status, payload = api("GET", "/auth/me", token=a1)
-    check(status == 401, "old access token is rejected after rotation", payload)
-    status, payload = api("POST", "/auth/refresh", {"refresh_token": r1})
-    check(status == 401 and error_code(payload) == "refresh_token_reuse", "reusing rotated refresh token returns refresh_token_reuse", payload)
-    status, payload = api("GET", "/auth/me", token=a2)
-    check(status == 401, "refresh reuse revokes the whole token family", payload)
-
-    # Login cycle for later tests.
-    status, payload = login("alice", "Password#123")
-    alice_sess = data_of(payload)
-    alice = alice_sess["access_token"]
-    alice_refresh = alice_sess["refresh_token"]
-
-    # Logout current session.
-    status, payload = api("POST", "/auth/logout", {}, token=alice)
-    check(status == 200 and data_of(payload).get("logged_out") is True
-          and data_of(payload).get("scope") == "current"
-          and data_of(payload).get("revoked_sessions") == 1,
-          "logout revokes current session", payload)
-    status, payload = api("GET", "/auth/me", token=alice)
-    check(status == 401, "access token is rejected immediately after logout", payload)
-    status, payload = api("POST", "/auth/refresh", {"refresh_token": alice_refresh})
-    check(status == 401 and error_code(payload) == "invalid_refresh_token", "refresh token is revoked after logout", payload)
-
-    # Logout all sessions.
-    a_one = token_for("alice")
-    status, payload = login("alice", "Password#123")
-    a_two = data_of(payload)["access_token"]
-    status, payload = api("POST", "/auth/logout", {"all": True}, token=a_one)
-    check(status == 200 and data_of(payload).get("scope") == "all"
-          and data_of(payload).get("revoked_sessions", 0) >= 2,
-          "logout {\"all\": true} revokes every active session", payload)
-    check(api("GET", "/auth/me", token=a_one)[0] == 401 and api("GET", "/auth/me", token=a_two)[0] == 401,
-          "all sessions are rejected after logout-all")
+    for route in ("/auth/login", "/auth/refresh", "/auth/logout"):
+        status, payload = api("POST", route, {})
+        check(status == 404, f"legacy custom endpoint {route} is absent", payload)
 
     alice = token_for("alice")
     bob = token_for("bob")
@@ -589,8 +575,9 @@ def main() -> int:
     check(status == 409 and error_code(payload) == "username_exists", "duplicate username returns 409", payload)
 
     status, payload = login(new_user, "E2eUser#123")
-    check(status == 200, "provisioned tenant admin can log in", payload)
-    new_user_token = data_of(payload).get("access_token", "")
+    new_user_token = access_from_signin(payload)
+    check(status == 200 and isinstance(new_user_token, str) and new_user_token.count(".") == 2,
+          "provisioned tenant admin can use native signin", payload)
     status, payload = api("GET", "/auth/me", token=new_user_token)
     ctx = data_of(payload).get("context", {})
     check(status == 200 and ctx.get("tenant_slug") == tenant_slug and ctx.get("platform_admin") is False,
@@ -632,10 +619,8 @@ def main() -> int:
     if status == 201:
         check(api("DELETE", f"/ngac/nodes/ua_super_{run}", token=superadmin)[0] == 200, "superadmin can delete cross-tenant node")
 
-    status, payload = api("POST", "/admin/sessions/purge", {}, carol)
-    check(status == 403, "non-platform user cannot purge sessions", payload)
     status, payload = api("POST", "/admin/sessions/purge", {}, superadmin)
-    check(status == 200 and isinstance(data_of(payload).get("deleted"), int), "superadmin can purge revoked/expired sessions", payload)
+    check(status == 404, "legacy custom session purge endpoint is absent", payload)
 
     # ------------------------------------------------------------------ summary
     print(f"\n==== RESULT: {PASSED} passed, {FAILED} failed ====")

@@ -286,12 +286,3 @@ DEFINE FUNCTION OVERWRITE fn::api::user_create($req: object) -> object {
     uas: $ua_nodes
   });
 };
-
-DEFINE FUNCTION OVERWRITE fn::api::session_purge($req: object) -> object {
-  LET $ctx = $req.context.ctx;
-  IF !$ctx.platform_admin {
-    RETURN fn::http::error(403, "forbidden", "Only a platform administrator can purge sessions", {});
-  };
-  LET $deleted = DELETE auth_session WHERE revoked_at != NONE OR refresh_expires_at < time::now();
-  RETURN fn::http::ok(200, { deleted: array::len($deleted) });
-};

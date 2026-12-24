@@ -52,7 +52,7 @@ await db.invalidate();  // 当前 SDK 连接立即退出认证状态
 3. token 对放在 `sessionStorage`，只用于当前标签页会话恢复。恢复时显式调用 `authenticate({access, refresh})`，避免依赖已经过期的 access。
 4. 当前服务可能禁止 guest RPC 的 `USE`，所以 `connect()` 不预选 NS/DB；NS/DB 只放在 record `signup/signin` 参数中。
 5. `src/lib/custom-api.ts` 只发 HTTP `Authorization: Bearer <原生JWT>`；SurrealDB 在 Custom API 前验证 JWT，`fn::mw::auth` 再从 `$auth` 获取 `app_user` record ID 并建立 NGAC 上下文。
-6. 旧的 `sat_` opaque token 路径仍保留：它继续通过 `X-Access-Token` 和 `auth_session` 验证，两套客户端互不影响。
+6. 项目没有 `auth_session`、opaque token 或自定义 `/auth/login`、`/auth/refresh`、`/auth/logout`；`X-Access-Token` 与 `Authorization: Token` 均不是认证回退路径。
 
 ## 登出的准确语义
 
@@ -64,7 +64,7 @@ await db.invalidate();  // 当前 SDK 连接立即退出认证状态
 
 ## 页面中的 Custom API 示例
 
-- 当前身份：`GET /auth/me`，原生路径的 `session` 为 `null`，`context.auth_mode = "native"`。
+- 当前身份：`GET /auth/me`，返回原生 `$auth` 对应的 `context` 与 `user`，不包含应用会话字段。
 - 资源中心：`GET /resources`、`POST /resources`、`DELETE /resources/:id`。
 - 权限诊断：`POST /ngac/check`；管理员可调用 `POST /ngac/explain` 查看阻塞点与证据。
 - 图审计：`GET /ngac/graph`，平台超管可留空 tenant 查询全图。

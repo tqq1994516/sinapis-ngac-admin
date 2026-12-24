@@ -3,7 +3,7 @@
 
 Order:
   1. framework/surql/00_bootstrap.surql  (root /sql, no NS/DB headers)
-  2. framework/surql/10..50_*.surql      (NS=ngac, DB=main)
+  2. framework/surql/05..50_*.surql      (legacy cleanup, schema, auth, APIs)
   3. example/seed/*.surql sorted by name (NS=ngac, DB=main)
 
 Every statement response is checked; the script exits non-zero on the first file with errors.
@@ -37,6 +37,7 @@ DB = os.environ.get("SURREAL_DB", "main")
 
 ROOT = Path(__file__).resolve().parent.parent
 FRAMEWORK_FILES = [
+    "05_remove_legacy_auth.surql",
     "10_schema.surql",
     "20_ngac_core.surql",
     "30_auth_authz.surql",

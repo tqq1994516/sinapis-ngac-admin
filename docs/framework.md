@@ -1,11 +1,11 @@
 # 第一部分：主体框架建模与说明
 
-本文档描述基于 **SurrealDB 4.0.0** 的后台权限管理脚手架的整体架构、数据建模、NGAC 决策语义、认证会话方案、Custom API 路由以及关键实现约束。样例场景与实际操作见 [example.md](example.md)。
+本文档描述基于 **SurrealDB 4.0.0** 的后台权限管理脚手架的整体架构、数据建模、NGAC 决策语义、原生认证与 grant 生命周期、Custom API 路由以及关键实现约束。样例场景与实际操作见 [example.md](example.md)。
 
 ## 1. 目标与边界
 
 - 所有业务接口都通过 `DEFINE API` 暴露，配合自定义 middleware（`fn::mw::auth`）和 service function（`fn::api::*`）实现。
-- 认证同时支持原生 **RECORD access + WITH REFRESH**（JS SDK 前端）和应用级 **opaque access token + refresh token**（旧客户端）；两条路径统一进入相同 NGAC 上下文。
+- 认证只使用原生 **RECORD access + WITH REFRESH**（JS SDK 前端）。Custom API 接受原生 Bearer JWT，并通过 `$auth` 建立 NGAC 上下文；不存在应用会话表或 opaque token 回退。
 - 授权使用 **NGAC（Next Generation Access Control）** 图模型，统一 `node` 表 + `assign` / `assoc` / `prohibit` 三类关系边。
 - 支持永久（`until = NONE`）与有限期（`until = 未来时间`）的授权和禁止。
 - 提供决策解释（`/ngac/explain`，定位阻塞点、展示活跃/过期证据）与完整 NGAC 图查询（`/ngac/graph`）。
@@ -17,42 +17,44 @@
 ## 2. 总体架构
 
 ```text
-HTTP Client (X-Access-Token: sat_...)
+JS SDK: signup / signin / WITH REFRESH / revoke / invalidate
         │
+        │  Authorization: Bearer <原生 access JWT>
         ▼
 SurrealDB HTTP: /api/ngac/main/<route>
-        │
+        │  先验证原生 RECORD access JWT，提供 $auth
         ▼
 DEFINE API route (framework/surql/50_api_routes.surql)
         │  middleware:
         │    api::req::body('json') / api::res::body('json')
-        │    fn::mw::auth()  -> 校验 access token、构造受信任 ctx
+        │    fn::mw::auth()  -> 只信任 $auth，构造受信任 ctx
         ▼
 Service function fn::api::* (40/41/42/43)
         │  调用 helpers (30) 与 NGAC 决策引擎 (20)
         ▼
-Tables (10): group / tenant / node / resource / app_user / auth_session
+Tables (10): group / tenant / node / resource / app_user
              assign / assoc / prohibit（RELATION，SCHEMAFULL）
 ```
 
-- **路由层**（`50_api_routes.surql`）：声明公共路由（`/health`、`/auth/login`、`/auth/refresh`）与受保护路由；受保护路由统一使用 `api::req::body('json'), api::res::body('json'), fn::mw::auth()` 中间件链。
-- **认证中间件**（`fn::mw::auth`）：原生 Bearer JWT 路径读取 `$auth`，opaque 路径校验 `auth_session`；随后统一校验用户状态、计算 `platform_admin`、解析租户作用域并注入 `$request.context.ctx`。
+- **路由层**（`50_api_routes.surql`）：只声明公开 `/health` 和受保护业务路由；受保护路由统一使用 `api::req::body('json'), api::res::body('json'), fn::mw::auth()` 中间件链。原生 `/signup`、`/signin` 和 SDK RPC 不属于 Custom API。
+- **认证中间件**（`fn::mw::auth`）：只读取 HTTP 层验证后的 `$auth`，要求它指向 `app_user`；随后校验用户 active、NGAC node 与租户状态，计算 `platform_admin` 并注入 `$request.context.ctx`。
 - **服务层**（`fn::api::*`）：参数校验、认证/管理权限检查、NGAC 决策检查、数据读写、统一响应封装。
 - **NGAC 引擎**（`20_ngac_core.surql`）：带 visited 集合和深度上限的 BFS 闭包、PReview 风格决策、解释审计。
-- **数据层**（`10_schema.surql`）：应用元数据、统一策略图、业务资源、用户、会话。
+- **数据层**（`10_schema.surql`）：应用元数据、统一策略图、业务资源和用户；不包含 `auth_session`。
 
 ## 3. 文件布局与导入顺序
 
 ```text
 framework/surql/
-  00_bootstrap.surql          # 创建 namespace `ngac` 与 database `main`（root /sql，无 NS/DB 头）
+  00_bootstrap.surql          # 创建 namespace `ngac` 与 database `main`
+  05_remove_legacy_auth.surql # 幂等清理旧自定义认证路由、函数和 auth_session
   10_schema.surql             # 表、字段、索引、RELATION 约束
   20_ngac_core.surql          # 闭包、PC 计算、check、explain
-  30_auth_authz.surql         # HTTP/响应辅助、token、middleware、管理权限 helper、解析与校验 helper
-  40_api_services_auth.surql  # login / refresh / logout / me
+  30_auth_authz.surql         # RECORD access、$auth middleware、管理权限与解析 helper
+  40_api_services_auth.surql  # /auth/me 原生身份与上下文查询
   41_api_services_ngac.surql  # check / explain / graph + node / edge CRUD
   42_api_services_resources.surql # 业务资源 CRUD
-  43_api_services_admin.surql # group / tenant / user / session 管理
+  43_api_services_admin.surql # group / tenant / user 开通
   50_api_routes.surql         # DEFINE API 路由
 
 example/seed/
@@ -61,7 +63,7 @@ example/seed/
   30_users_resources.surql    # 7 个演示账号、6 个样例资源及对应 object 节点
 ```
 
-导入顺序严格为：`00` → `10` → `20` → `30` → `40` → `41` → `42` → `43` → `50` → `example/seed/10` → `20` → `30`。本地/CI 均可直接运行 `python scripts/import_surql.py`（加 `--reset` 会先删除 `ngac` namespace 再导入）。
+导入顺序严格为：`00` → `05` → `10` → `20` → `30` → `40` → `41` → `42` → `43` → `50` → `example/seed/10` → `20` → `30`。本地/CI 均可直接运行 `python scripts/import_surql.py`（加 `--reset` 会先删除 `ngac` namespace 再导入）。`05` 是单向清理，旧 opaque token 不再有效。
 
 ## 4. 数据模型
 
@@ -121,20 +123,13 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 
 ### 4.4 应用用户 `app_user`
 
-- 这是**应用级用户表，同时也是原生 RECORD access 的目标表**。原有自定义 `/auth/login` 继续使用 `auth_session`；JS SDK 则通过 `DEFINE ACCESS app_user` 对同一批记录执行原生 SIGNUP/SIGNIN。
+- 这是**应用级用户表，同时也是原生 RECORD access 的目标表**。JS SDK 通过 `DEFINE ACCESS app_user` 对同一批记录执行原生 SIGNUP/SIGNIN；Custom API 不再有自定义登录或刷新接口。
 - 字段：`username`（唯一索引）、`name`、`password_hash`（Argon2id，`crypto::argon2::generate` 生成，`crypto::argon2::compare` 校验）、`active`、`tenant`、`group`、`node`（对应 NGAC `user` 节点）。
 - 用户可属于多个 UA，成员关系通过 `user -> assign -> ua` 表达（支持有限期 `until`）。
 
-### 4.5 会话 `auth_session`
+### 4.5 原生 grant（无应用会话表）
 
-| 字段 | 说明 |
-| --- | --- |
-| `user` | `record<app_user>` |
-| `access_hash` / `refresh_hash` | 只保存 token 的 SHA-256 哈希（唯一索引），不落明文 |
-| `access_expires_at` / `refresh_expires_at` | access 默认 15 分钟；refresh 默认 30 天 |
-| `rotated_from` | 轮换来源的旧会话 |
-| `revoked_at` / `revoke_reason` | 撤销时间与原因：`rotated` / `logout` / `logout_all` / `refresh_reuse` / `expired` |
-| `ip` / `user_agent` | 可选审计信息 |
+原生 access/refresh grant 由 SurrealDB 管理，不映射成 `auth_session` 业务表。JS SDK 使用 `WITH REFRESH` 获取和轮换 token 对；管理端的 grant 清理/撤销使用 `ACCESS ... PURGE` / `ACCESS ... REVOKE` 运维语句，不能通过 SurQL function 或 Custom API 间接暴露。
 
 ### 4.6 策略关系表
 
@@ -215,37 +210,23 @@ up(node) = 从 node 出发沿“活跃”的 assign 边向上可达的所有节�
 
 ## 6. 认证设计
 
-### 6.1 双认证模式
-
-项目保留两套可独立使用的认证路径，最终都生成同一个 NGAC `ctx`：
-
-**A. 原生 RECORD access（当前 JS SDK 前端）**
+### 6.1 原生 RECORD access + WITH REFRESH
 
 - `30_auth_authz.surql` 定义 `DEFINE ACCESS app_user ... WITH REFRESH`，access 15 分钟，grant/session 30 天。
 - 现有 seed 用户的 `password_hash` 可直接用于原生 SIGNIN；SIGNUP 块使用 Argon2id 哈希密码，并创建 `app_user`、NGAC user node 和默认 `ua_acme_member` ASSIGN。
-- JS SDK 调用 `signup()` / `signin()`，通过 `auth` 事件跟踪自动续期后的 token 对；其他数据请求仍只调用 Custom API。
-- HTTP 层先验证原生 Bearer JWT，`fn::mw::auth` 再读取 `$auth` 指向的 `app_user`，校验 active/node 并建立上下文。
+- JS SDK 调用 `signup()` / `signin()`，通过 `auth` 事件跟踪自动续期后的 token 对；其他数据请求只调用 Custom API。
+- HTTP 层先验证原生 Bearer JWT，`fn::mw::auth` 再读取 `$auth` 指向的 `app_user`，校验 active/node/tenant 并建立上下文。
+- Custom API 仅保留 `GET /auth/me` 身份查询；注册、登录、续期和登出不再暴露为 `/auth/*` 业务路由。
 - 封装 `logout()` 内部通过 SDK `revoke()` 撤销 refresh grant，再 `invalidate()` 清理当前连接。`ACCESS ... SHOW / REVOKE` 不能放进 `DEFINE FUNCTION`、`DEFINE API THEN` 或 `DEFINE EVENT`，因此不把 revoke 包装成 SurQL 自定义接口。
 - **限制**：上述登出不等于已签发 access JWT 在所有连接上即时全局失效；若需要该能力，应增加 `AUTHENTICATE + jti` 状态校验。
 
-**B. 应用级 opaque token（原有 API 客户端与测试）**
+### 6.2 Bearer 传输与 grant 运维
 
-- Token 格式：`sat_` + 两段 UUID v7（access），`srt_` + 两段 UUID v7（refresh）。
-- 数据库只保存 `crypto::sha256(token)`；access TTL 15 分钟，refresh TTL 30 天。
-- 登录：校验 `active` 用户与 Argon2id 密码，创建 `auth_session`，返回 token 对与过期时间。
-- 续期 `/auth/refresh`：按 `refresh_hash` 查找会话；若会话已 `revoked` 且 `revoke_reason = "rotated"`，判定为旧 refresh 重放，撤销该用户全部活跃会话（`reason = "refresh_reuse"`）并返回 401 `refresh_token_reuse`；否则创建新会话（`rotated_from` 指向旧会话），旧会话置 `revoked_at=now`、`revoke_reason="rotated"`。
-- access 校验中间件：要求 `access_hash` 匹配、`revoked_at = NONE`、`access_expires_at > now`、用户 `active = true`、`user.node` 存在；否则 401/403。
-- 登出 `/auth/logout`：默认撤销当前会话（`logout`），传 `{"all": true}` 撤销该用户全部活跃会话（`logout_all`）。这条表驱动路径撤销后 access 立即失效，对应 refresh 也无法再换新 token。
+Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 层先完成认证，middleware 使用 `$auth`，不会把 token 当业务数据查询。
 
-### 6.2 传输方式：区分原生 JWT 与 opaque token
-
-**原生路径**：Custom API 请求使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 层会先完成认证，middleware 使用 `$auth`，不要把原生 JWT 当 opaque token 哈希查询。
-
-**Opaque 路径**：HTTP 层同样会拦截 `Authorization: Bearer sat_...` 并把它当原生 JWT，导致请求在进入 Custom API 前返回 401。因此旧客户端约定：
-
-- **首选**：`X-Access-Token: sat_...` 请求头。
-- **兼容**：`Authorization: Token sat_...`（SurrealDB 不会拦截 `Token` 方案）。
-- 自定义登录响应中的 `token_type: "Bearer"` 仅表示语义，opaque token 调用 Custom API 时不要放入 `Authorization: Bearer`。
+- `X-Access-Token` 与 `Authorization: Token` 不是认证回退，携带它们访问受保护接口返回 401。
+- 原生 grant 的清理和撤销通过 SurrealDB `ACCESS ... PURGE` / `ACCESS ... REVOKE` 运维语句处理，不属于业务 Custom API。
+- `/auth/me` 只返回 `context` 和 `user`，不返回应用 session 或 token。
 
 ### 6.3 受信任上下文 `ctx`
 
@@ -262,14 +243,11 @@ up(node) = 从 node 出发沿“活跃”的 assign 边向上可达的所有节�
   "tenant_slug": "acme",
   "tenant_name": "Acme Corp",
   "group_id": "group:nova",
-  "platform_admin": false,
-  "auth_mode": "native",
-  "session_id": null,
-  "access_expires_at": null
+  "platform_admin": false
 }
 ```
 
-- 原生路径 `auth_mode = "native"`，`session_id/access_expires_at` 为 `NONE`，`/auth/me` 的 `session` 也为 `null`；opaque 路径仍返回对应 `auth_session` 信息。
+- `/auth/me` 只返回上述 `context` 与完整 `user`，不包含 `auth_mode`、`session_id`、`access_expires_at` 或 `session`。
 - `platform_admin` 每次都从 NGAC 图实时计算：`user_node` 是否通过活跃 assign 边可达 `node:ua_platform_superadmin`，不依赖可伪造的 token claim。
 - `X-Tenant` 请求头可切换当前租户作用域（默认使用用户 `home_tenant`）；租户不存在/被停用会在中间件直接 403；但具体数据访问仍会经过各接口的 NGAC/管理权限检查，不能仅靠切换 header 越权。
 
@@ -302,7 +280,7 @@ up(node) = 从 node 出发沿“活跃”的 assign 边向上可达的所有节�
 
 ## 8. Custom API 路由与服务
 
-### 8.1 路由清单（22 条 `DEFINE API`）
+### 8.1 路由清单（18 条 `DEFINE API`）
 
 前缀：`/api/ngac/main`。
 
@@ -311,15 +289,12 @@ up(node) = 从 node 出发沿“活跃”的 assign 边向上可达的所有节�
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /health` | 健康检查 |
-| `POST /auth/login` | 账号密码登录，返回 access/refresh token |
-| `POST /auth/refresh` | refresh 轮换续期（含重用检测） |
 
-**需要 `X-Access-Token`**
+**需要 `Authorization: Bearer <原生JWT>`**
 
 | 方法与路径 | 权限/说明 |
 | --- | --- |
-| `POST /auth/logout` | 撤销当前会话；body `{"all": true}` 撤销全部会话 |
-| `GET /auth/me` | 返回当前 `context`、`user`、`session` |
+| `GET /auth/me` | 返回当前 `context` 与 `user` |
 | `POST /ngac/check` | NGAC 决策；`{op, object, user?}`；`user` 可传 username / `u_xxx` / `node:u_xxx` |
 | `POST /ngac/explain` | 审计解释与阻塞点；需对对象有审计权限 |
 | `GET /ngac/graph[?tenant=slug]` | NGAC 图查询；按角色/参数返回 all/group/tenant 作用域 |
@@ -343,7 +318,6 @@ up(node) = 从 node 出发沿“活跃”的 assign 边向上可达的所有节�
 | `GET /admin/tenants` | 按调用者角色返回全部/集团/本租户列表 |
 | `POST /admin/tenants` | 平台超管创建租户及 bootstrap 节点（PC/UA all/UA admin/UA member/OA root + 初始边 + 超管 assoc） |
 | `POST /admin/users` | 平台超管 / 租户管理员 / 集团管理员在权限范围内创建应用用户，分配 UA（支持 `uas` 数组） |
-| `POST /admin/sessions/purge` | 平台超管清理已撤销或已过期的会话记录 |
 
 ### 8.2 统一响应与错误码
 
@@ -359,9 +333,9 @@ up(node) = 从 node 出发沿“活跃”的 assign 边向上可达的所有节�
 { "ok": false, "error": { "code": "pc_not_covered", "message": "...", "details": { ... } } }
 ```
 
-常见 HTTP 状态：200（OK）、201（创建）、400（参数/格式/策略对非法）、401（认证失败/过期/撤销/重放）、403（认证通过但无权限/作用域不允许）、404（节点/边/资源/租户不存在）、409（重复、节点被引用、受保护节点）、500（未预期异常）。
+常见 HTTP 状态：200（OK）、201（创建）、400（参数/格式/策略对非法）、401（原生认证失败/过期）、403（认证通过但无权限/作用域不允许）、404（节点/边/资源/租户或旧认证路由不存在）、409（重复、节点被引用、受保护节点）、500（未预期异常）。
 
-常见错误码包括：`unauthorized`、`invalid_token`、`invalid_credentials`、`missing_credentials`、`missing_refresh_token`、`invalid_refresh_token`、`refresh_token_expired`、`refresh_token_reuse`、`account_unavailable`、`account_not_provisioned`、`tenant_unavailable`、`tenant_suspended`、`invalid_body`、`invalid_op`、`invalid_kind`、`invalid_node_id`、`node_not_found`、`node_exists`、`node_in_use`、`protected_node`、`invalid_assign_pair`、`invalid_assoc_pair`、`invalid_prohibit_pair`、`invalid_ops`、`invalid_until`、`edge_exists`、`edge_not_found`、`would_cycle`、`resource_not_found`、`invalid_title`、`oa_required`、`oa_scope_mismatch`、`scope_required`、`scope_mismatch`、`forbidden`、`invalid_slug`、`group_exists`、`tenant_exists`、`username_exists`、`invalid_username`、`invalid_password`、`invalid_uas`、`invalid_ua`。
+常见错误码包括：`unauthorized`、`account_unavailable`、`account_not_provisioned`、`tenant_unavailable`、`tenant_suspended`、`invalid_body`、`invalid_op`、`invalid_kind`、`invalid_node_id`、`node_not_found`、`node_exists`、`node_in_use`、`protected_node`、`invalid_assign_pair`、`invalid_assoc_pair`、`invalid_prohibit_pair`、`invalid_ops`、`invalid_until`、`edge_exists`、`edge_not_found`、`would_cycle`、`resource_not_found`、`invalid_title`、`oa_required`、`oa_scope_mismatch`、`scope_required`、`scope_mismatch`、`forbidden`、`invalid_slug`、`group_exists`、`tenant_exists`、`username_exists`、`invalid_username`、`invalid_password`、`invalid_uas`、`invalid_ua`。
 
 ### 8.3 资源创建与权限
 
@@ -373,19 +347,18 @@ up(node) = 从 node 出发沿“活跃”的 assign 边向上可达的所有节�
 ## 9. SurrealDB 4.0.0 实现注意事项（已落到代码）
 
 1. **`FLEXIBLE` 字段语法**：`DEFINE FIELD attrs ON node TYPE object FLEXIBLE DEFAULT {};`（`FLEXIBLE` 必须在 `TYPE object` 之后）。
-2. **保留变量名**：`$token`、`$session` 是 SurrealDB 保护变量，不能用作函数参数或 `LET` 变量；代码使用 `$tok`、`$sess_info`。
-3. **data-dependent DDL 报错**：4.0.0 在函数里同时使用 `fn::token::access()`/`fn::token::refresh()` 与自定义 `fn::token::hash()`，并包含 `CREATE ONLY auth_session` 时可能触发 `The engine cannot run this statement: data-dependent DDL`；因此登录/刷新直接使用内建 `crypto::sha256(...)`，`fn::token::hash` 仅保留为辅助定义。
-4. **`Authorization: Bearer` 被 HTTP 层截获**：自定义 opaque token 不能走 Bearer，统一使用 `X-Access-Token`（兼容 `Authorization: Token`）。
-5. **JSON body 中的 record 样式字符串会被自动转成 record 值**：Custom API `api::req::body('json')` 会把形如 `"node:obj_x"` 的 JSON 字符串解析成 record 类型；因此 `fn::node::resolve` / `fn::edge::resolve` / `fn::resource::resolve` 同时接受 record 与 string，并显式校验表名前缀与存在性。
-6. **`type::table()` 返回 `table` 类型而非字符串**：不能用 `type::table($v) = "node"` 做等值判断；代码用 `<string>$v` 前缀（如 `node:` / `app_user:` / `resource:`）判断。
-7. **自动生成 record key 不含连字符**：`rand::uuid::v7()` 的连字符会触发 SurrealDB record ID 反引号转义（如 `node:\`obj_...\``），因此资源 object 节点和默认节点 key 使用去掉 `-` 的 UUID。
-8. **多方法路由块语法**：`DEFINE API OVERWRITE '/path' FOR any PERMISSIONS FULL FOR get ... MIDDLEWARE ... PERMISSIONS FULL THEN { ... } FOR post ...;`。
-9. **服务端启动建议**：`surreal start memory --bind 127.0.0.1:18000 --user root --pass root --log warn --deny-arbitrary-query record,guest`（`--deny-arbitrary-query` 用于降低误用任意查询的风险；业务表权限本身为 `NONE`）。
+2. **原生认证变量**：`$token`、`$session`、`$auth` 是 SurrealDB 管理变量；middleware 只把 `$auth` 作为身份来源，不读取业务 token 表。
+3. **Bearer 由 HTTP 层先验证**：无效、过期或缺失的原生 JWT 会在进入业务函数前返回 401；middleware 不做第二套 token 校验。
+4. **JSON body 中的 record 样式字符串会被自动转成 record 值**：Custom API `api::req::body('json')` 会把形如 `"node:obj_x"` 的 JSON 字符串解析成 record 类型；因此 `fn::node::resolve` / `fn::edge::resolve` / `fn::resource::resolve` 同时接受 record 与 string，并显式校验表名前缀与存在性。
+5. **`type::table()` 返回 `table` 类型而非字符串**：不能用 `type::table($v) = "node"` 做等值判断；代码用 `<string>$v` 前缀（如 `node:` / `app_user:` / `resource:`）判断。
+6. **自动生成 record key 不含连字符**：`rand::uuid::v7()` 的连字符会触发 SurrealDB record ID 反引号转义，因此资源 object 节点和默认节点 key 使用去掉 `-` 的 UUID。
+7. **多方法路由块语法**：`DEFINE API OVERWRITE '/path' FOR any PERMISSIONS FULL FOR get ... MIDDLEWARE ... PERMISSIONS FULL THEN { ... } FOR post ...;`。
+8. **服务端启动建议**：`surreal start memory --bind 127.0.0.1:18000 --user root --pass root --log warn --deny-arbitrary-query record,guest`（`--deny-arbitrary-query` 用于降低误用任意查询的风险；业务表权限本身为 `NONE`）。
 
 ## 10. 扩展指南
 
 - **新增业务资源域**：沿用 `resource` + `object` 节点 + `object -> oa` 的 1:1 模式；或新增独立业务表并在服务函数中调用 `fn::ngac::check`/`fn::resource::can_*` 判定权限。
 - **新增接口**：在 `41/42/43` 中定义 `fn::api::xxx($req: object) -> object`（接收 `$req.context.ctx`），在 `50_api_routes.surql` 中用 `DEFINE API OVERWRITE` 挂载，受保护路由 middleware 链保持 `api::req::body('json'), api::res::body('json'), fn::mw::auth()`。
 - **新增操作类型**：目前 `ops` 支持 `read/write/delete/manage`；如新增 `approve`，需同步扩展 `20` 中 `$op IN [...]` 校验、`30` `fn::ops::valid`、以及服务层的 op 校验。
-- **调整 TTL**：access/refresh 过期时间与 `expires_in: 900` 定义在 `40_api_services_auth.surql`，修改时保持两者一致。
+- **调整 TTL**：原生 access 与 grant/session 的过期时间统一定义在 `30_auth_authz.surql` 的 `DEFINE ACCESS app_user ... DURATION FOR TOKEN ... FOR GRANT ... FOR SESSION ...`。
 - **接入真实组织**：用 `/admin/groups`、`/admin/tenants`、`/admin/users` 创建租户与账号后，再通过节点/边接口按真实部门（UA）、文档域（OA）、资源目录（object）和策略类（PC）录入策略即可。

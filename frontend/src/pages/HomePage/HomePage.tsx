@@ -505,7 +505,7 @@ export default function HomePage() {
                     {me.context.platform_admin && <span className="rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-700">平台超管</span>}
                   </div>
                   <p className="mt-1 text-xs text-slate-500">
-                    {me.context.tenant_name ?? "集团/平台作用域"} · {me.context.user_node} · {me.context.auth_mode}
+                    {me.context.tenant_name ?? "集团/平台作用域"} · {me.context.user_node} · RECORD access
                   </p>
                 </div>
               </div>

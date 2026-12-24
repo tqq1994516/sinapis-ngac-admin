@@ -1,6 +1,6 @@
 -- framework/surql/10_schema.surql
 -- Core schema: platform/tenant metadata, unified NGAC policy graph, business resources,
--- application users and opaque auth sessions.
+-- and application users authenticated by native RECORD access.
 -- Target: SurrealDB 4.0.0 (namespace `ngac`, database `main`).
 -- All tables default to PERMISSIONS NONE. Clients never query tables directly; access
 -- goes through DEFINE API handlers (definer's rights) after explicit auth + NGAC checks.
@@ -60,7 +60,7 @@ DEFINE INDEX IF NOT EXISTS resource_node ON resource FIELDS node UNIQUE;
 DEFINE INDEX IF NOT EXISTS resource_oa ON resource FIELDS oa;
 
 -- ---------------------------------------------------------------------------
--- Application user shared by native RECORD access and the legacy custom API login.
+-- Application users authenticated exclusively by native RECORD access.
 -- ---------------------------------------------------------------------------
 DEFINE TABLE IF NOT EXISTS app_user SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS username ON app_user TYPE string
@@ -75,26 +75,6 @@ DEFINE FIELD IF NOT EXISTS created_at ON app_user TYPE datetime DEFAULT time::no
 DEFINE INDEX IF NOT EXISTS app_user_username ON app_user FIELDS username UNIQUE;
 DEFINE INDEX IF NOT EXISTS app_user_tenant ON app_user FIELDS tenant;
 DEFINE INDEX IF NOT EXISTS app_user_node ON app_user FIELDS node;
-
--- ---------------------------------------------------------------------------
--- Opaque token sessions (custom access token + refresh token)
--- ---------------------------------------------------------------------------
-DEFINE TABLE IF NOT EXISTS auth_session SCHEMAFULL;
-DEFINE FIELD IF NOT EXISTS user ON auth_session TYPE record<app_user>;
-DEFINE FIELD IF NOT EXISTS access_hash ON auth_session TYPE string;
-DEFINE FIELD IF NOT EXISTS refresh_hash ON auth_session TYPE string;
-DEFINE FIELD IF NOT EXISTS access_expires_at ON auth_session TYPE datetime;
-DEFINE FIELD IF NOT EXISTS refresh_expires_at ON auth_session TYPE datetime;
-DEFINE FIELD IF NOT EXISTS created_at ON auth_session TYPE datetime DEFAULT time::now();
-DEFINE FIELD IF NOT EXISTS rotated_from ON auth_session TYPE option<record<auth_session>>;
-DEFINE FIELD IF NOT EXISTS revoked_at ON auth_session TYPE option<datetime>;
-DEFINE FIELD IF NOT EXISTS revoke_reason ON auth_session TYPE option<string>;
-DEFINE FIELD IF NOT EXISTS ip ON auth_session TYPE option<string>;
-DEFINE FIELD IF NOT EXISTS user_agent ON auth_session TYPE option<string>;
-DEFINE INDEX IF NOT EXISTS auth_session_access_hash ON auth_session FIELDS access_hash UNIQUE;
-DEFINE INDEX IF NOT EXISTS auth_session_refresh_hash ON auth_session FIELDS refresh_hash UNIQUE;
-DEFINE INDEX IF NOT EXISTS auth_session_user ON auth_session FIELDS user;
-DEFINE INDEX IF NOT EXISTS auth_session_refresh_exp ON auth_session FIELDS refresh_expires_at;
 
 -- ---------------------------------------------------------------------------
 -- NGAC relation tables

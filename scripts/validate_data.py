@@ -82,6 +82,7 @@ def main() -> int:
         active_finite_assoc = sql("SELECT VALUE id FROM assoc WHERE until != NONE AND until > time::now();")[0]
         expired_assoc = sql("SELECT VALUE id FROM assoc WHERE until != NONE AND until <= time::now();")[0]
         finite_assign = sql("SELECT VALUE id FROM assign WHERE until != NONE AND until > time::now();")[0]
+        db_info = sql("INFO FOR DB;")[0]
     except Exception as exc:
         print(f"FATAL: {exc}", file=sys.stderr)
         return 2
@@ -94,6 +95,14 @@ def main() -> int:
     node_by_id = {n["id"]: n for n in nodes}
     resource_ids = {r["id"] for r in resources}
     usernames = {u["username"] for u in users}
+
+    # --- native authentication boundary --------------------------------------
+    check("auth_session" not in db_info.get("tables", {}),
+          "legacy auth_session table is absent")
+    access_definitions = db_info.get("accesses", {})
+    app_user_access = access_definitions.get("app_user", "")
+    check("WITH REFRESH" in app_user_access,
+          "app_user RECORD access is defined WITH REFRESH", access_definitions)
 
     # --- sample organization ---------------------------------------------------
     check({"group:nova"} <= {g["id"] for g in groups}, "group:nova exists")

@@ -57,9 +57,9 @@ try {
 
   const me = await api("/auth/me");
   assert.equal(me.data.user.username, username);
-  assert.equal(me.data.context.auth_mode, "native");
-  assert.equal(me.data.session, null);
-  console.log("PASS Custom API reads $auth and returns native context");
+  assert.equal(me.data.context.username, username);
+  assert.equal("session" in me.data, false);
+  console.log("PASS Custom API reads $auth without an application session table");
 
   const decision = await api("/ngac/check", {
     method: "POST",

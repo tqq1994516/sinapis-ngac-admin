@@ -1,6 +1,6 @@
 -- framework/surql/30_auth_authz.surql
--- Native RECORD access, opaque token compatibility, response helpers,
--- authentication middleware and policy-management authz helpers.
+-- Native RECORD access, response helpers, authentication middleware and
+-- policy-management authorization helpers. No application-owned tokens or sessions.
 
 -- ---------------------------------------------------------------------------
 -- Native RECORD access for browser SDK authentication
@@ -67,74 +67,17 @@ DEFINE FUNCTION OVERWRITE fn::http::error($status: int, $code: string, $message:
   };
 };
 
-DEFINE FUNCTION OVERWRITE fn::http::bearer($headers: object) -> option<string> {
-  -- SurrealDB's HTTP transport consumes and validates `Authorization: Bearer ...` itself
-  -- (treating it as a native SurrealDB JWT) before custom APIs run. Therefore the
-  -- application-level opaque access token is accepted via `X-Access-Token`, or via
-  -- `Authorization: Token <token>` as a fallback scheme that SurrealDB passes through.
-  LET $x = $headers["x-access-token"];
-  IF type::is_string($x) AND string::trim($x) != "" {
-    RETURN string::trim($x);
-  };
-  LET $raw = $headers["authorization"];
-  IF $raw = NONE OR !type::is_string($raw) {
-    RETURN NONE;
-  };
-  IF !string::starts_with($raw, "Token ") {
-    RETURN NONE;
-  };
-  LET $tok = string::trim(string::slice($raw, 6));
-  IF string::len($tok) = 0 {
-    RETURN NONE;
-  };
-  RETURN $tok;
-};
-
--- ---------------------------------------------------------------------------
--- Opaque token generation / hashing
--- ---------------------------------------------------------------------------
-DEFINE FUNCTION OVERWRITE fn::token::access() -> string {
-  RETURN "sat_" + <string>rand::uuid::v7() + <string>rand::uuid::v7();
-};
-
-DEFINE FUNCTION OVERWRITE fn::token::refresh() -> string {
-  RETURN "srt_" + <string>rand::uuid::v7() + <string>rand::uuid::v7();
-};
-
-DEFINE FUNCTION OVERWRITE fn::token::hash($tok: string) -> string {
-  RETURN crypto::sha256($tok);
-};
-
 -- ---------------------------------------------------------------------------
 -- Authentication middleware
---   Native path: SurrealDB validates Authorization: Bearer <JWT> before the
---     custom API runs; use the trusted $auth app_user record ID here.
---   Opaque path: preserve the original X-Access-Token / Token + auth_session
---     validation so existing clients and tests remain compatible.
---   Both paths produce the same NGAC ctx consumed by every service function.
+-- SurrealDB validates Authorization: Bearer <native JWT> before the custom API
+-- runs. The trusted $auth app_user record ID is the only accepted identity source.
 -- ---------------------------------------------------------------------------
 DEFINE FUNCTION OVERWRITE fn::mw::auth($req: object, $next: function) -> object {
-  LET $tok = fn::http::bearer($req.headers);
-  LET $native = $auth != NONE;
-  IF $tok = NONE AND !$native {
-    RETURN fn::http::error(401, "unauthorized", "Missing access token; use a native Bearer JWT or X-Access-Token", {});
+  IF $auth = NONE {
+    RETURN fn::http::error(401, "unauthorized", "A valid native RECORD access Bearer JWT is required", {});
   };
 
-  LET $hash = IF $native { NONE } ELSE { crypto::sha256($tok) };
-  LET $sess = IF $native {
-    { user: $auth }
-  } ELSE {
-    array::first(
-      SELECT * FROM auth_session
-      WHERE access_hash = $hash AND revoked_at = NONE AND access_expires_at > time::now()
-      LIMIT 1
-    )
-  };
-  IF $sess = NONE {
-    RETURN fn::http::error(401, "invalid_token", "Access token is invalid, expired or revoked", {});
-  };
-
-  LET $user = SELECT * FROM ONLY $sess.user;
+  LET $user = SELECT * FROM ONLY $auth;
   IF $user = NONE OR $user.active != true {
     RETURN fn::http::error(401, "account_unavailable", "Account is disabled or missing", {});
   };
@@ -167,10 +110,7 @@ DEFINE FUNCTION OVERWRITE fn::mw::auth($req: object, $next: function) -> object 
     tenant_slug: IF $tenant != NONE { record::id($tenant.id) } ELSE { NONE },
     tenant_name: IF $tenant != NONE { $tenant.name } ELSE { NONE },
     group_id: $group,
-    platform_admin: $platform,
-    auth_mode: IF $native { "native" } ELSE { "opaque" },
-    session_id: IF $native { NONE } ELSE { $sess.id },
-    access_expires_at: IF $native { NONE } ELSE { $sess.access_expires_at }
+    platform_admin: $platform
   };
 
   RETURN $next($req + { context: { ctx: $ctx } });

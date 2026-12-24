@@ -101,9 +101,6 @@ export interface MeResponse {
     tenant_name?: string | null;
     group_id?: string | null;
     platform_admin: boolean;
-    auth_mode: "native" | "opaque";
-    session_id?: string | null;
-    access_expires_at?: string | null;
   };
   user: {
     id: string;
@@ -114,12 +111,6 @@ export interface MeResponse {
     group?: string | null;
     node: string;
     created_at?: string;
-  };
-  session: null | {
-    id: string;
-    created_at?: string;
-    access_expires_at?: string;
-    refresh_expires_at?: string;
   };
 }
 

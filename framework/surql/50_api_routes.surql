@@ -1,8 +1,8 @@
 -- framework/surql/50_api_routes.surql
 -- HTTP endpoints exposed via DEFINE API.
 -- Public URL prefix: /api/ngac/main/<route>
--- All business endpoints are protected by fn::mw::auth, which resolves the opaque access
--- token and injects $request.context.ctx for the service function.
+-- Protected business endpoints use fn::mw::auth, which trusts only the native
+-- RECORD access identity in $auth and injects $request.context.ctx.
 
 -- ---------------------------------------------------------------------------
 -- Public endpoints
@@ -20,39 +20,9 @@ DEFINE API OVERWRITE '/health'
       }
     };
 
-DEFINE API OVERWRITE '/auth/login'
-  FOR any
-  PERMISSIONS FULL
-  FOR post
-    MIDDLEWARE api::req::body('json'), api::res::body('json')
-    PERMISSIONS FULL
-    THEN {
-      fn::api::auth_login($request)
-    };
-
-DEFINE API OVERWRITE '/auth/refresh'
-  FOR any
-  PERMISSIONS FULL
-  FOR post
-    MIDDLEWARE api::req::body('json'), api::res::body('json')
-    PERMISSIONS FULL
-    THEN {
-      fn::api::auth_refresh($request)
-    };
-
 -- ---------------------------------------------------------------------------
--- Protected authentication/session endpoints
+-- Protected identity endpoint. Authentication itself is native SDK functionality.
 -- ---------------------------------------------------------------------------
-DEFINE API OVERWRITE '/auth/logout'
-  FOR any
-  PERMISSIONS FULL
-  FOR post
-    MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
-    THEN {
-      fn::api::auth_logout($request)
-    };
-
 DEFINE API OVERWRITE '/auth/me'
   FOR any
   PERMISSIONS FULL
@@ -248,7 +218,7 @@ DEFINE API OVERWRITE '/resources/:id'
     };
 
 -- ---------------------------------------------------------------------------
--- Administration (tenants / groups / users / session cleanup)
+-- Administration (tenants / groups / users)
 -- ---------------------------------------------------------------------------
 DEFINE API OVERWRITE '/admin/groups'
   FOR any
@@ -284,14 +254,4 @@ DEFINE API OVERWRITE '/admin/users'
     PERMISSIONS FULL
     THEN {
       fn::api::user_create($request)
-    };
-
-DEFINE API OVERWRITE '/admin/sessions/purge'
-  FOR any
-  PERMISSIONS FULL
-  FOR post
-    MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
-    THEN {
-      fn::api::session_purge($request)
     };
