@@ -300,8 +300,10 @@ def main() -> int:
     check(status == 200 and data.get("scope", {}).get("type") == "tenant"
           and data.get("scope", {}).get("tenant_slug") == "acme"
           and data.get("counts", {}).get("nodes", 0) >= 20
-          and len(data.get("assign", [])) > 0 and len(data.get("assoc", [])) > 0 and len(data.get("prohibit", [])) > 0,
-          "tenant admin retrieves full Acme NGAC graph", payload)
+          and len(data.get("assign", [])) > 0 and len(data.get("assoc", [])) > 0 and len(data.get("prohibit", [])) > 0
+          and any(e.get("in") == "node:obj_acme_handbook" and e.get("out") == "node:oa_acme_docs"
+                  for e in data.get("govern", [])),
+          "tenant admin retrieves full Acme NGAC graph including lightweight governance", payload)
     status, payload = api("GET", "/ngac/graph?tenant=globex", token=grace)
     check(status == 200 and data_of(payload).get("scope", {}).get("tenant_slug") == "globex",
           "group admin retrieves tenant-scoped Globex graph", payload)
@@ -366,6 +368,17 @@ def main() -> int:
     check(status == 400 and error_code(payload) == "invalid_assign_pair", "invalid ASSIGN pair is rejected", payload)
     status, payload = api("DELETE", f"/ngac/assign/{assign_id.split(':')[1]}", token=carol)
     check(status == 200 and data_of(payload).get("deleted") is True, "tenant admin deletes ASSIGN edge", payload)
+    status, payload = api("GET", f"/history/assign/{assign_id.split(':', 1)[1]}", token=carol)
+    history = data_of(payload)
+    revisions = history.get("revisions", [])
+    check(status == 200 and [r.get("action") for r in revisions] == ["CREATE", "DELETE"]
+          and history.get("current") is None,
+          "deleted ASSIGN retains its event timeline", payload)
+    if revisions:
+        at = urllib.parse.quote(revisions[0]["snapshot_at"], safe="")
+        status, payload = api("GET", f"/history/assign/{assign_id.split(':', 1)[1]}?at={at}", token=carol)
+        check(status == 200 and data_of(payload).get("snapshot", {}).get("id") == assign_id,
+              "VERSION reads the ASSIGN state before deletion", payload)
     status, payload = api("DELETE", f"/ngac/assign/{assign_id.split(':')[1]}", token=carol)
     check(status == 404 and error_code(payload) == "edge_not_found", "deleting missing ASSIGN edge returns 404", payload)
 
@@ -441,6 +454,7 @@ def main() -> int:
     data = data_of(payload)
     res_id = data.get("resource", {}).get("id")
     res_node = data.get("resource", {}).get("node")
+    res_key = res_id.split(":", 1)[1] if isinstance(res_id, str) else "missing"
     check(status == 201 and isinstance(res_id, str) and isinstance(res_node, str)
           and res_node.startswith("node:obj_") and "`" not in res_node
           and data.get("node", {}).get("kind") == "object",
@@ -456,6 +470,44 @@ def main() -> int:
     status, payload = api("PATCH", f"/resources/{res_id}", {"title": f"E2E Doc {run} v2", "content": "v2"}, carol)
     check(status == 200 and data_of(payload).get("title", "").endswith("v2") and data_of(payload).get("content") == "v2",
           "tenant admin updates resource", payload)
+    status, payload = api("GET", f"/ngac/nodes/{res_node.split(':')[1]}", token=carol)
+    check(status == 200 and data_of(payload).get("name") == f"E2E Doc {run} v2"
+          and data_of(payload).get("attrs", {}).get("resource_kind") == "document",
+          "resource update event synchronizes its object node", payload)
+
+    status, payload = api("GET", f"/history/resource/{res_key}", token=carol)
+    history = data_of(payload)
+    revisions = history.get("revisions", [])
+    create_revision = next((r for r in revisions if r.get("action") == "CREATE"), {})
+    update_revision = next((r for r in reversed(revisions) if r.get("action") == "UPDATE"), {})
+    check(status == 200 and [r.get("action") for r in revisions] == ["CREATE", "UPDATE"]
+          and history.get("snapshot", {}).get("content") == "v2",
+          "resource history exposes CREATE/UPDATE and the latest VERSION snapshot", payload)
+    if create_revision:
+        at = urllib.parse.quote(create_revision["snapshot_at"], safe="")
+        status, payload = api("GET", f"/history/resource/{res_key}?at={at}", token=carol)
+        check(status == 200 and data_of(payload).get("snapshot", {}).get("content") == "v1"
+              and data_of(payload).get("snapshot", {}).get("title") == f"E2E Doc {run}",
+              "VERSION returns the pre-update resource snapshot", payload)
+    if update_revision:
+        at = urllib.parse.quote(update_revision["snapshot_at"], safe="")
+        status, payload = api("GET", f"/history/resource/{res_key}?at={at}", token=carol)
+        check(status == 200 and data_of(payload).get("snapshot", {}).get("content") == "v2",
+              "VERSION returns the post-update resource snapshot", payload)
+    status, payload = api("GET", f"/history/node/{res_node.split(':')[1]}", token=carol)
+    node_revisions = data_of(payload).get("revisions", [])
+    check(status == 200 and [r.get("action") for r in node_revisions] == ["CREATE", "UPDATE"]
+          and data_of(payload).get("snapshot", {}).get("name") == f"E2E Doc {run} v2",
+          "event-generated object node has its own versioned timeline", payload)
+    status, payload = api("GET", f"/history/resource/{res_key}", token=alice)
+    check(status == 403 and error_code(payload) == "forbidden", "regular member cannot read audit history", payload)
+    status, payload = api("GET", "/history/resource/res_globex_runbook", token=carol)
+    check(status == 403 and error_code(payload) == "forbidden", "tenant admin cannot read another tenant's history", payload)
+    status, payload = api("GET", f"/history/resource/{res_key}?at=not-a-date", token=carol)
+    check(status == 400 and error_code(payload) == "invalid_timestamp", "history rejects an invalid VERSION timestamp", payload)
+    status, payload = api("GET", f"/history/govern/{res_node.split(':')[1]}", token=carol)
+    check(status == 400 and error_code(payload) == "invalid_history_table", "history rejects unsupported lightweight relation table", payload)
+
     status, payload = api("PATCH", f"/resources/{res_id}", {"content": "bob was here"}, bob)
     check(status == 403 and isinstance(payload, dict) and payload.get("error", {}).get("details", {}).get("reason") == "prohibition",
           "bob is denied resource write by prohibition", payload)
@@ -476,6 +528,22 @@ def main() -> int:
     check(status == 404 and error_code(payload) == "resource_not_found", "deleted resource returns 404", payload)
     status, payload = api("GET", f"/ngac/nodes/{res_node.split(':')[1]}", token=carol)
     check(status == 404, "resource delete also removes paired object node", payload)
+    status, payload = api("GET", f"/history/resource/{res_key}", token=carol)
+    deleted_history = data_of(payload)
+    deleted_revisions = deleted_history.get("revisions", [])
+    check(status == 200 and bool(deleted_revisions) and deleted_revisions[-1].get("action") == "DELETE"
+          and deleted_history.get("current") is None and deleted_history.get("snapshot") is None,
+          "deleted resource retains history while current and latest snapshot are empty", payload)
+    predelete_revision = next((r for r in reversed(deleted_revisions) if r.get("action") == "UPDATE"), {})
+    if predelete_revision:
+        at = urllib.parse.quote(predelete_revision["snapshot_at"], safe="")
+        status, payload = api("GET", f"/history/resource/{res_key}?at={at}", token=carol)
+        check(status == 200 and data_of(payload).get("snapshot", {}).get("content") == "v2",
+              "VERSION still reads the pre-deletion resource state", payload)
+    status, payload = api("GET", "/ngac/graph?tenant=acme", token=carol)
+    check(status == 200 and not any(e.get("in") == res_node or e.get("out") == res_node
+                                    for e in data_of(payload).get("govern", [])),
+          "resource cleanup event removes its lightweight governance edge", payload)
 
     status, payload = api("POST", "/resources", {"title": "bad oa", "oa": "node:obj_acme_handbook"}, carol)
     check(status == 400 and error_code(payload) == "oa_required", "resource creation requires an OA node", payload)

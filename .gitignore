@@ -2,6 +2,9 @@
 frontend/node_modules/
 frontend/dist/
 
+# Local SurrealKV data (use a temporary directory in CI)
+/ngac-data/
+
 # Local environment files (keep .env.example)
 **/.env
 **/.env.local

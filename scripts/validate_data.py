@@ -69,6 +69,16 @@ def sql(query: str) -> list[object]:
     return [r.get("result") for r in rows]
 
 
+def cache_hits(value: object) -> int:
+    """Sum cache_hits metrics anywhere in an EXPLAIN FULL plan."""
+    if isinstance(value, dict):
+        return (int(value.get("cache_hits", 0))
+                + sum(cache_hits(item) for key, item in value.items() if key != "cache_hits"))
+    if isinstance(value, list):
+        return sum(cache_hits(item) for item in value)
+    return 0
+
+
 def main() -> int:
     try:
         nodes = sql("SELECT * FROM node;")[0]
@@ -79,10 +89,22 @@ def main() -> int:
         assigns = sql("SELECT * FROM assign;")[0]
         assocs = sql("SELECT * FROM assoc;")[0]
         prohibits = sql("SELECT * FROM prohibit;")[0]
+        governs = sql("SELECT * FROM govern;")[0]
+        change_events = sql("SELECT * FROM change_event;")[0]
         active_finite_assoc = sql("SELECT VALUE id FROM assoc WHERE until != NONE AND until > time::now();")[0]
         expired_assoc = sql("SELECT VALUE id FROM assoc WHERE until != NONE AND until <= time::now();")[0]
         finite_assign = sql("SELECT VALUE id FROM assign WHERE until != NONE AND until > time::now();")[0]
         db_info = sql("INFO FOR DB;")[0]
+        govern_plan = sql("SELECT ->govern->node FROM node:obj_acme_handbook EXPLAIN FULL;")[0]
+        reference_plan = sql("SELECT * FROM node:obj_acme_handbook<~resource EXPLAIN FULL;")[0]
+        precreate_snapshot = sql("""
+            LET $created = array::first(SELECT VALUE at FROM change_event
+              WHERE target = resource:res_acme_handbook AND action = 'CREATE');
+            SELECT * FROM resource:res_acme_handbook VERSION $created;
+        """)[-1]
+        current_snapshot = sql(
+            "SELECT * FROM resource:res_acme_handbook VERSION time::now();"
+        )[0]
     except Exception as exc:
         print(f"FATAL: {exc}", file=sys.stderr)
         return 2
@@ -90,6 +112,7 @@ def main() -> int:
     print("== Imported data summary ==")
     print(f"  groups={len(groups)} tenants={len(tenants)} app_users={len(users)} nodes={len(nodes)}")
     print(f"  resources={len(resources)} assign={len(assigns)} assoc={len(assocs)} prohibit={len(prohibits)}")
+    print(f"  govern={len(governs)} change_events={len(change_events)}")
 
     node_ids = {n["id"] for n in nodes}
     node_by_id = {n["id"]: n for n in nodes}
@@ -103,6 +126,21 @@ def main() -> int:
     app_user_access = access_definitions.get("app_user", "")
     check("WITH REFRESH" in app_user_access,
           "app_user RECORD access is defined WITH REFRESH", access_definitions)
+
+    # --- versioned storage and graph execution capabilities -------------------
+    table_definitions = db_info.get("tables", {})
+    check("INLINE EDGES 128" in table_definitions.get("node", "")
+          and "INLINE REFERENCES 64" in table_definitions.get("node", ""),
+          "node enables inline edge and reference caches", table_definitions.get("node"))
+    check("INLINE REFERENCES 8" in table_definitions.get("resource", ""),
+          "resource enables inline incoming-reference caches", table_definitions.get("resource"))
+    check("LIGHTWEIGHT" in table_definitions.get("govern", ""),
+          "resource governance uses a LIGHTWEIGHT relation", table_definitions.get("govern"))
+    check(cache_hits(govern_plan) >= 1, "govern graph traversal hits INLINE EDGES cache", govern_plan)
+    check(cache_hits(reference_plan) >= 1, "<~ resource lookup hits INLINE REFERENCES cache", reference_plan)
+    check(precreate_snapshot == [], "VERSION before resource creation returns no record", precreate_snapshot)
+    check(len(current_snapshot) == 1 and current_snapshot[0].get("id") == "resource:res_acme_handbook",
+          "VERSION at now reads the current resource on versioned SurrealKV", current_snapshot)
 
     # --- sample organization ---------------------------------------------------
     check({"group:nova"} <= {g["id"] for g in groups}, "group:nova exists")
@@ -147,9 +185,14 @@ def main() -> int:
             paired_errors.append(f"{res.get('id')}: object node back-reference mismatch")
         if res.get("oa") not in node_ids or node_by_id[res["oa"]].get("kind") != "oa":
             paired_errors.append(f"{res.get('id')}: invalid OA {res.get('oa')}")
-        if not any(e.get("in") == res.get("node") and e.get("out") == res.get("oa") for e in assigns):
-            paired_errors.append(f"{res.get('id')}: object node not assigned to its OA")
+        if not any(e.get("in") == res.get("node") and e.get("out") == res.get("oa") for e in governs):
+            paired_errors.append(f"{res.get('id')}: object node has no lightweight governance edge to its OA")
     check(not paired_errors, "every resource has a live object node governed by its OA", paired_errors)
+    check(len(governs) == len(resources), "each resource has exactly one lightweight governance edge")
+    check(all(str(e.get("id", "")).startswith("govern:[") for e in governs),
+          "lightweight governance edges use canonical idempotent [in, out] IDs", governs)
+    check(not any(e.get("reason") == "resource governance" for e in assigns),
+          "legacy property-bearing resource governance ASSIGN edges are absent")
 
     # --- users have NGAC nodes and memberships --------------------------------
     user_errors = []
@@ -163,7 +206,7 @@ def main() -> int:
 
     # --- edge endpoint integrity ----------------------------------------------
     edge_errors = []
-    for table, edges in (("assign", assigns), ("assoc", assocs), ("prohibit", prohibits)):
+    for table, edges in (("assign", assigns), ("assoc", assocs), ("prohibit", prohibits), ("govern", governs)):
         for e in edges:
             if e.get("in") not in node_ids or e.get("out") not in node_ids:
                 edge_errors.append(f"{table}:{e.get('id')} dangling endpoint")
@@ -172,6 +215,18 @@ def main() -> int:
                 if n.get("tenant") is None and n.get("group") is None
                 and n.get("id") not in {"node:ua_platform_superadmin", "node:u_superadmin"}]
     check(not unscoped, "every node is scoped to a tenant or a group (except platform superadmin bootstrap nodes)", unscoped)
+
+    resource_create_targets = {
+        e.get("target") for e in change_events
+        if e.get("table_name") == "resource" and e.get("action") == "CREATE"
+    }
+    check(expected_resources <= resource_create_targets,
+          "synchronous events index the creation of every sample resource",
+          sorted(expected_resources - resource_create_targets))
+    check(all(e.get("table_name") in {"resource", "node", "assign", "assoc", "prohibit"}
+              and e.get("action") in {"CREATE", "UPDATE", "DELETE"}
+              and e.get("at") for e in change_events),
+          "every change event has a supported target, action and timestamp")
 
     # --- semantic seed invariants ---------------------------------------------
     check(len(active_finite_assoc) >= 1, "at least one finite ASSOC is currently active", active_finite_assoc)

@@ -24,14 +24,16 @@ DEFINE INDEX IF NOT EXISTS tenant_group ON tenant FIELDS group;
 -- NGAC unified node table
 -- kind: user | ua | oa | object | pc
 -- ---------------------------------------------------------------------------
-DEFINE TABLE IF NOT EXISTS node SCHEMAFULL;
+-- Inline adjacency and incoming record-reference caches. High-degree nodes
+-- automatically fall back to indexed adjacency keys when a bucket fills.
+DEFINE TABLE OVERWRITE node SCHEMAFULL INLINE EDGES 128 INLINE REFERENCES 64;
 DEFINE FIELD IF NOT EXISTS kind ON node TYPE string
   ASSERT $value IN ["user", "ua", "oa", "object", "pc"];
 DEFINE FIELD IF NOT EXISTS name ON node TYPE string;
 DEFINE FIELD IF NOT EXISTS tenant ON node TYPE option<record<tenant>>;
 DEFINE FIELD IF NOT EXISTS group ON node TYPE option<record<group>>;
 DEFINE FIELD IF NOT EXISTS sensitive ON node TYPE bool DEFAULT false;
-DEFINE FIELD IF NOT EXISTS resource ON node TYPE option<record>;
+DEFINE FIELD OVERWRITE resource ON node TYPE option<record<resource>> REFERENCE DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS attrs ON node TYPE object FLEXIBLE DEFAULT {};
 DEFINE FIELD IF NOT EXISTS created_at ON node TYPE datetime DEFAULT time::now();
 DEFINE FIELD IF NOT EXISTS updated_at ON node TYPE option<datetime>;
@@ -43,14 +45,14 @@ DEFINE INDEX IF NOT EXISTS node_resource ON node FIELDS resource;
 -- ---------------------------------------------------------------------------
 -- Business resource protected by an NGAC object node
 -- ---------------------------------------------------------------------------
-DEFINE TABLE IF NOT EXISTS resource SCHEMAFULL;
+DEFINE TABLE OVERWRITE resource SCHEMAFULL INLINE REFERENCES 8;
 DEFINE FIELD IF NOT EXISTS title ON resource TYPE string;
 DEFINE FIELD IF NOT EXISTS content ON resource TYPE string DEFAULT "";
 DEFINE FIELD IF NOT EXISTS kind ON resource TYPE string DEFAULT "document";
 DEFINE FIELD IF NOT EXISTS tenant ON resource TYPE option<record<tenant>>;
 DEFINE FIELD IF NOT EXISTS group ON resource TYPE option<record<group>>;
-DEFINE FIELD IF NOT EXISTS oa ON resource TYPE record<node>;
-DEFINE FIELD IF NOT EXISTS node ON resource TYPE record<node>;
+DEFINE FIELD OVERWRITE oa ON resource TYPE record<node> REFERENCE;
+DEFINE FIELD OVERWRITE node ON resource TYPE record<node> REFERENCE;
 DEFINE FIELD IF NOT EXISTS owner ON resource TYPE option<record<app_user>>;
 DEFINE FIELD IF NOT EXISTS created_at ON resource TYPE datetime DEFAULT time::now();
 DEFINE FIELD IF NOT EXISTS updated_at ON resource TYPE datetime DEFAULT time::now();
@@ -70,7 +72,7 @@ DEFINE FIELD IF NOT EXISTS password_hash ON app_user TYPE string;
 DEFINE FIELD IF NOT EXISTS active ON app_user TYPE bool DEFAULT true;
 DEFINE FIELD IF NOT EXISTS tenant ON app_user TYPE option<record<tenant>>;
 DEFINE FIELD IF NOT EXISTS group ON app_user TYPE option<record<group>>;
-DEFINE FIELD IF NOT EXISTS node ON app_user TYPE option<record<node>>;
+DEFINE FIELD OVERWRITE node ON app_user TYPE option<record<node>> REFERENCE DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS created_at ON app_user TYPE datetime DEFAULT time::now();
 DEFINE INDEX IF NOT EXISTS app_user_username ON app_user FIELDS username UNIQUE;
 DEFINE INDEX IF NOT EXISTS app_user_tenant ON app_user FIELDS tenant;
@@ -115,3 +117,28 @@ DEFINE FIELD IF NOT EXISTS created_by ON prohibit TYPE option<record<app_user>>;
 DEFINE INDEX IF NOT EXISTS prohibit_in ON prohibit FIELDS in;
 DEFINE INDEX IF NOT EXISTS prohibit_out ON prohibit FIELDS out;
 DEFINE INDEX IF NOT EXISTS prohibit_until ON prohibit FIELDS until;
+
+-- ---------------------------------------------------------------------------
+-- Lightweight resource governance: object -> OA. No properties, events or fields
+-- by design; finite/described policy remains on the three classic relations.
+-- Its canonical [in, out] ID makes a governance pair idempotent.
+-- ---------------------------------------------------------------------------
+DEFINE TABLE IF NOT EXISTS govern TYPE RELATION IN node OUT node LIGHTWEIGHT;
+
+-- ---------------------------------------------------------------------------
+-- Change timeline written by synchronous events. VERSION reads the snapshots;
+-- this table is an index of event times, not a second copy of every revision.
+-- ---------------------------------------------------------------------------
+DEFINE TABLE IF NOT EXISTS change_event SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS target ON change_event TYPE record;
+DEFINE FIELD IF NOT EXISTS table_name ON change_event TYPE string
+  ASSERT $value IN ["resource", "node", "assign", "assoc", "prohibit"];
+DEFINE FIELD IF NOT EXISTS action ON change_event TYPE string
+  ASSERT $value IN ["CREATE", "UPDATE", "DELETE"];
+DEFINE FIELD IF NOT EXISTS at ON change_event TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS actor ON change_event TYPE option<record> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS tenant ON change_event TYPE option<record<tenant>> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS group ON change_event TYPE option<record<group>> DEFAULT NONE;
+DEFINE INDEX IF NOT EXISTS change_event_target_at ON change_event FIELDS target, at;
+DEFINE INDEX IF NOT EXISTS change_event_tenant ON change_event FIELDS tenant;
+DEFINE INDEX IF NOT EXISTS change_event_group ON change_event FIELDS group;

@@ -67,10 +67,10 @@ jobs:
           sudo mv /tmp/surreal /usr/local/bin/surreal
           surreal version
 
-      - name: Start temporary in-memory SurrealDB
+      - name: Start temporary versioned SurrealKV
         run: |
           set -euo pipefail
-          nohup surreal start memory \
+          nohup surreal start "surrealkv://${RUNNER_TEMP}/sinapis-ngac-versioned?versioned=true" \
             --bind 127.0.0.1:18000 \
             --user "$SURREAL_USER" \
             --pass "$SURREAL_PASS" \

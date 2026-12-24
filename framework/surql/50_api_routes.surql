@@ -177,6 +177,19 @@ DEFINE API OVERWRITE '/ngac/prohibit/:id'
     };
 
 -- ---------------------------------------------------------------------------
+-- Versioned record history (19 API routes in total)
+-- ---------------------------------------------------------------------------
+DEFINE API OVERWRITE '/history/:table/:id'
+  FOR any
+  PERMISSIONS FULL
+  FOR get
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::history($request)
+    };
+
+-- ---------------------------------------------------------------------------
 -- Business resource CRUD
 -- ---------------------------------------------------------------------------
 DEFINE API OVERWRITE '/resources'

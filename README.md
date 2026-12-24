@@ -1,6 +1,6 @@
 # SurrealDB 4.0 NGAC 后台权限管理脚手架
 
-基于 **SurrealDB 4.0.0** 的可运行后台权限管理系统。业务接口通过 `DEFINE API` + middleware + function 实现，不依赖外部后端服务；认证只保留原生 **`RECORD access + WITH REFRESH`（JS SDK 前端）**。项目包含 NGAC 鉴权与审计、节点/策略边/资源 CRUD、永久与有限期授权/禁止，以及平台超管跨租户和集团管理员部分跨租户能力。
+基于 **SurrealDB 4.0.0 + SurrealKV（versioned=true）** 的可运行后台权限管理系统。业务接口通过 `DEFINE API` + middleware + function 实现，不依赖外部后端服务；认证只保留原生 **`RECORD access + WITH REFRESH`（JS SDK 前端）**。项目包含 NGAC 鉴权与审计、节点/策略边/资源 CRUD、永久与有限期授权/禁止、同步事件自动化、`VERSION` 历史快照，以及平台超管跨租户和集团管理员部分跨租户能力。
 
 项目分为两部分：
 
@@ -14,14 +14,17 @@
 ├── framework/surql/
 │   ├── 00_bootstrap.surql          # namespace / database 初始化
 │   ├── 05_remove_legacy_auth.surql # 幂等移除旧 opaque token 路由、函数和 auth_session
-│   ├── 10_schema.surql             # app_user / node / 策略边 / resource 等表定义
+│   ├── 10_schema.surql             # 表、字段、索引、LIGHTWEIGHT 与 INLINE 缓存
+│   ├── 11_graph_migration.surql    # 旧资源治理 ASSIGN -> GOVERN 幂等迁移
+│   ├── 15_events.surql             # 同步资源生命周期事件与 change_event 时间线
 │   ├── 20_ngac_core.surql          # NGAC 闭包、决策、explain 核心函数
 │   ├── 30_auth_authz.surql         # RECORD access、$auth middleware、权限辅助
 │   ├── 40_api_services_auth.surql  # 原生身份查询 /auth/me
 │   ├── 41_api_services_ngac.surql  # check / explain / graph、节点与策略边 CRUD
 │   ├── 42_api_services_resources.surql # 资源 CRUD
 │   ├── 43_api_services_admin.surql # 集团 / 租户 / 用户开通
-│   └── 50_api_routes.surql         # 18 条 DEFINE API 路由
+│   ├── 44_api_services_history.surql # VERSION 历史时间线与快照
+│   └── 50_api_routes.surql         # 19 条 DEFINE API 路由
 ├── example/seed/                   # Nova / Acme / Globex 样例组织、策略与资源
 ├── scripts/
 │   ├── import_surql.py             # 按顺序导入，支持 --reset
@@ -43,6 +46,9 @@
 - **Custom API 只处理业务**：所有受保护请求使用 `Authorization: Bearer <原生JWT>`，middleware 只信任 `$auth`，不再读取应用 token 或会话表。
 - **无自定义认证接口**：不存在 `/auth/login`、`/auth/refresh`、`/auth/logout`、`auth_session`、`sat_` 或 `srt_`；`X-Access-Token` 与 `Authorization: Token` 不是回退路径。
 - **NGAC 鉴权**：PC / UA / OA / object 节点与 ASSIGN / ASSOC / PROHIBIT 三类边；支持永久和有限期授权/禁止。
+- **图执行优化**：资源治理使用无属性 `LIGHTWEIGHT govern`；`node` 配置 `INLINE EDGES 128 INLINE REFERENCES 64`，图遍历与 `<~` 反查可命中内联缓存，超容量自动回退索引。
+- **同步事件**：资源创建、标题同步、删除清理由事务内 EVENT 自动完成；策略和资源变更自动写入 `change_event`，不使用非确定性的异步鉴权副作用。
+- **版本历史**：`GET /history/:table/:id` 返回时间线和快照；`?at=` 通过 `SELECT ... VERSION` 读取任意时间点，包括删除前状态。
 - **权限审计**：`/ngac/explain` 返回阻塞点、缺失 PC、活跃/过期证据；`/ngac/graph` 支持平台、集团、租户作用域。
 - **CRUD**：节点、策略边和资源，包含环检测、策略对校验、引用保护和 object 节点联动。
 - **多租户**：平台超管跨租户；集团管理员可查看本集团图并配置部分跨租户策略。
@@ -58,8 +64,8 @@
 ### 启动数据库并验证
 
 ```powershell
-# 终端 1：启动内存实例
-surreal start memory --bind 127.0.0.1:18000 --user root --pass root `
+# 终端 1：启动启用版本化的 SurrealKV（本地数据保存在 ngac-data）
+surreal start "surrealkv://ngac-data?versioned=true" --bind 127.0.0.1:18000 --user root --pass root `
   --log warn --deny-arbitrary-query record,guest
 
 # 终端 2：项目根目录
@@ -70,7 +76,7 @@ python scripts\e2e_test.py
 
 ```bash
 # Linux / macOS
-surreal start memory --bind 127.0.0.1:18000 --user root --pass root \
+surreal start "surrealkv://ngac-data?versioned=true" --bind 127.0.0.1:18000 --user root --pass root \
   --log warn --deny-arbitrary-query record,guest &
 
 python scripts/import_surql.py --reset
@@ -81,6 +87,8 @@ python scripts/e2e_test.py
 - 数据库：`http://127.0.0.1:18000`
 - Custom API 前缀：`http://127.0.0.1:18000/api/ngac/main`
 - 可覆盖环境变量：`SURREAL_URL`、`SURREAL_NS`、`SURREAL_DB`、`SURREAL_ACCESS`、`API_PREFIX`、`WAIT_SECONDS`
+
+`SELECT ... VERSION` 依赖 versioned SurrealKV。若改用 `memory` 或不支持版本化的引擎，鉴权和 CRUD 仍可用，但历史接口会返回引擎能力错误。
 
 ### 启动 JS SDK 前端
 
@@ -129,7 +137,7 @@ await logout();
 
 curl 场景可用原生 `/signin` 获取 JWT，完整示例见 [docs/example.md](docs/example.md)。
 
-## API 概览（18 条 `DEFINE API` 路由）
+## API 概览（19 条 `DEFINE API` 路由）
 
 除 `GET /health` 外，以下路由都要求原生 Bearer JWT。
 
@@ -147,27 +155,29 @@ curl 场景可用原生 `/signin` 获取 JWT，完整示例见 [docs/example.md]
 | `POST /ngac/prohibit`、`DELETE /ngac/prohibit/:id` | PROHIBIT 创建 / 删除 |
 | `GET /resources`、`POST /resources` | 资源列表 / 创建 |
 | `GET /resources/:id`、`PATCH /resources/:id`、`DELETE /resources/:id` | 资源查询 / 更新 / 删除 |
+| `GET /history/:table/:id[?at=RFC3339]` | 资源、节点或策略边的时间线与版本快照 |
 | `POST /admin/groups` | 创建集团及默认节点与策略边 |
 | `GET /admin/tenants`、`POST /admin/tenants` | 租户列表 / 创建 |
 | `POST /admin/users` | 创建应用用户并分配 UA |
 
 ## 测试与 CI
 
-- `python scripts/import_surql.py [--reset]`：按 cleanup → schema → NGAC → auth → services → routes → seed 顺序导入。
-- `python scripts/validate_data.py`：检查样例完整性、`auth_session` 不存在，以及 `app_user` access 包含 `WITH REFRESH`。
-- `python scripts/e2e_test.py`：使用原生 `/signin` JWT 覆盖 NGAC 决策、审计、图、CRUD、管理边界，并确认旧认证路由和 token 回退不可用。
+- `python scripts/import_surql.py [--reset]`：按 cleanup → schema → migration → events → NGAC → auth → services/history → routes → seed 顺序导入。
+- `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取和原生认证边界。
+- `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照、删除后追溯和管理边界。
 - `cd frontend; npm run lint; npm run build`：前端 TypeScript、ESLint 与生产构建。
 - `cd frontend; npm run test:sdk`：真实 SDK 注册、`WITH REFRESH` token 对、`$auth`、NGAC、资源、封装登出和 revoked refresh 重放失败。
-- GitHub Actions 在临时内存 SurrealDB 上执行同样验证。
+- GitHub Actions 在 Runner 临时目录启动 **versioned SurrealKV**，执行相同的数据、历史与前端验证。
 
 ## GitHub Pages
 
-`.github/workflows/pages.yml` 会启动临时内存 SurrealDB、导入数据、执行真实前端 SDK/Custom API 验证，再发布静态前端。默认不需要持久数据库；Action 结束后公开 Pages 使用 `https://surrealdb.invalid` 占位地址，因此静态页可访问但不能继续登录和查询。
+`.github/workflows/pages.yml` 会在 Runner 临时目录启动 versioned SurrealKV、导入数据、执行真实前端 SDK/Custom API 验证，再发布静态前端。默认不需要持久数据库；Action 结束后临时数据随 Runner 回收，公开 Pages 使用 `https://surrealdb.invalid` 占位地址，因此静态页可访问但不能继续登录和查询。
 
 只有希望公开 Pages 长期连接真实数据库时，才配置 `VITE_SURREAL_HTTP` 等仓库变量、独立部署 SurrealDB 并开放 CORS/WSS。详见 [frontend/README.md](frontend/README.md)。
 
 ## 升级与安全说明
 
 - `05_remove_legacy_auth.surql` 是**单向清理**：重新导入会删除旧 `auth_session` 及自定义认证路由/函数，旧 opaque token 随之失效。
+- `11_graph_migration.surql` 会把旧 `reason = "resource governance"` 的 `object -> assign -> oa` 迁移为轻量 `govern`，并重建 `REFERENCE` 反向引用缓存；执行前仍建议备份。历史只对新存储支持范围内的版本可读，切换引擎不会凭空补出旧快照。
 - 生产环境请替换演示密码、启用 TLS、修改 root 凭据，并限制 `/sql` 管理面访问。
 - 样例公开 SIGNUP 默认开通为 Acme 成员，仅用于演示；生产应改为邀请或管理员审核开通。

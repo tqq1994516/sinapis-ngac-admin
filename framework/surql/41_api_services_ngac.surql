@@ -111,12 +111,16 @@ DEFINE FUNCTION OVERWRITE fn::api::ngac_graph($req: object) -> object {
       LET $g_assigns = SELECT * FROM assign WHERE in IN $g_ids OR out IN $g_ids;
       LET $g_assocs = SELECT * FROM assoc WHERE in IN $g_ids OR out IN $g_ids;
       LET $g_prohibits = SELECT * FROM prohibit WHERE in IN $g_ids OR out IN $g_ids;
+      LET $g_governs = SELECT * FROM govern WHERE in IN $g_ids OR out IN $g_ids;
       LET $g_eps = array::union(
         array::union(
           array::union(array::map($g_assigns, |$e| $e.in), array::map($g_assigns, |$e| $e.out)),
           array::union(array::map($g_assocs, |$e| $e.in), array::map($g_assocs, |$e| $e.out))
         ),
-        array::union(array::map($g_prohibits, |$e| $e.in), array::map($g_prohibits, |$e| $e.out))
+        array::union(
+          array::union(array::map($g_prohibits, |$e| $e.in), array::map($g_prohibits, |$e| $e.out)),
+          array::union(array::map($g_governs, |$e| $e.in), array::map($g_governs, |$e| $e.out))
+        )
       );
       LET $g_external_ids = array::complement(array::distinct($g_eps), $g_ids);
       LET $g_external = SELECT * FROM node WHERE id IN $g_external_ids;
@@ -129,19 +133,22 @@ DEFINE FUNCTION OVERWRITE fn::api::ngac_graph($req: object) -> object {
           external_nodes: array::len($g_external),
           assign: array::len($g_assigns),
           assoc: array::len($g_assocs),
-          prohibit: array::len($g_prohibits)
+          prohibit: array::len($g_prohibits),
+          govern: array::len($g_governs)
         },
         nodes: $g_nodes,
         external_nodes: $g_external,
         assign: $g_assigns,
         assoc: $g_assocs,
-        prohibit: $g_prohibits
+        prohibit: $g_prohibits,
+        govern: $g_governs
       });
     };
     LET $all_nodes = SELECT * FROM node;
     LET $all_assign = SELECT * FROM assign;
     LET $all_assoc = SELECT * FROM assoc;
     LET $all_prohibit = SELECT * FROM prohibit;
+    LET $all_govern = SELECT * FROM govern;
     RETURN fn::http::ok(200, {
       scope: { type: "all", tenant: NONE, group: NONE },
       generated_at: time::now(),
@@ -151,13 +158,15 @@ DEFINE FUNCTION OVERWRITE fn::api::ngac_graph($req: object) -> object {
         external_nodes: 0,
         assign: array::len($all_assign),
         assoc: array::len($all_assoc),
-        prohibit: array::len($all_prohibit)
+        prohibit: array::len($all_prohibit),
+        govern: array::len($all_govern)
       },
       nodes: $all_nodes,
       external_nodes: [],
       assign: $all_assign,
       assoc: $all_assoc,
-      prohibit: $all_prohibit
+      prohibit: $all_prohibit,
+      govern: $all_govern
     });
   };
 
@@ -172,6 +181,7 @@ DEFINE FUNCTION OVERWRITE fn::api::ngac_graph($req: object) -> object {
   LET $assigns = SELECT * FROM assign WHERE in IN $scope_ids OR out IN $scope_ids;
   LET $assocs = SELECT * FROM assoc WHERE in IN $scope_ids OR out IN $scope_ids;
   LET $prohibits = SELECT * FROM prohibit WHERE in IN $scope_ids OR out IN $scope_ids;
+  LET $governs = SELECT * FROM govern WHERE in IN $scope_ids OR out IN $scope_ids;
 
   LET $a_in = array::map($assigns, |$e| $e.in);
   LET $a_out = array::map($assigns, |$e| $e.out);
@@ -179,10 +189,13 @@ DEFINE FUNCTION OVERWRITE fn::api::ngac_graph($req: object) -> object {
   LET $s_out = array::map($assocs, |$e| $e.out);
   LET $p_in = array::map($prohibits, |$e| $e.in);
   LET $p_out = array::map($prohibits, |$e| $e.out);
+  LET $g_in = array::map($governs, |$e| $e.in);
+  LET $g_out = array::map($governs, |$e| $e.out);
   LET $eps1 = array::union($a_in, $a_out);
   LET $eps2 = array::union($s_in, $s_out);
   LET $eps3 = array::union($p_in, $p_out);
-  LET $endpoints = array::distinct(array::union(array::union($eps1, $eps2), $eps3));
+  LET $eps4 = array::union($g_in, $g_out);
+  LET $endpoints = array::distinct(array::union(array::union($eps1, $eps2), array::union($eps3, $eps4)));
   LET $external_ids = array::complement($endpoints, $scope_ids);
   LET $external_nodes = SELECT * FROM node WHERE id IN $external_ids;
 
@@ -201,13 +214,15 @@ DEFINE FUNCTION OVERWRITE fn::api::ngac_graph($req: object) -> object {
       external_nodes: array::len($external_nodes),
       assign: array::len($assigns),
       assoc: array::len($assocs),
-      prohibit: array::len($prohibits)
+      prohibit: array::len($prohibits),
+      govern: array::len($governs)
     },
     nodes: $scope_nodes,
     external_nodes: $external_nodes,
     assign: $assigns,
     assoc: $assocs,
-    prohibit: $prohibits
+    prohibit: $prohibits,
+    govern: $governs
   });
 };
 
@@ -411,16 +426,19 @@ DEFINE FUNCTION OVERWRITE fn::api::node_delete($req: object) -> object {
   LET $asg = SELECT * FROM assign WHERE in = $node_id OR out = $node_id;
   LET $asc = SELECT * FROM assoc WHERE in = $node_id OR out = $node_id;
   LET $pro = SELECT * FROM prohibit WHERE in = $node_id OR out = $node_id;
-  LET $res = SELECT * FROM resource WHERE oa = $node_id OR node = $node_id;
-  LET $usr = SELECT * FROM app_user WHERE node = $node_id;
+  LET $gov = SELECT * FROM govern WHERE in = $node_id OR out = $node_id;
+  -- REFERENCE fields + INLINE REFERENCES feed these <~ backlink lookups.
+  LET $res = SELECT * FROM $node_id<~resource;
+  LET $usr = SELECT * FROM $node_id<~app_user;
   LET $refs = {
     assign: array::len($asg),
     assoc: array::len($asc),
     prohibit: array::len($pro),
+    govern: array::len($gov),
     resource: array::len($res),
     app_user: array::len($usr)
   };
-  LET $total = $refs.assign + $refs.assoc + $refs.prohibit + $refs.resource + $refs.app_user;
+  LET $total = $refs.assign + $refs.assoc + $refs.prohibit + $refs.govern + $refs.resource + $refs.app_user;
   IF $total > 0 {
     RETURN fn::http::error(409, "node_in_use", "Node is still referenced by graph edges or records", $refs);
   };

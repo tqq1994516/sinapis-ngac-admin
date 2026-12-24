@@ -1,18 +1,19 @@
 # 第一部分：主体框架建模与说明
 
-本文档描述基于 **SurrealDB 4.0.0** 的后台权限管理脚手架的整体架构、数据建模、NGAC 决策语义、原生认证与 grant 生命周期、Custom API 路由以及关键实现约束。样例场景与实际操作见 [example.md](example.md)。
+本文档描述基于 **SurrealDB 4.0.0 + versioned SurrealKV** 的后台权限管理脚手架，包括整体架构、NGAC 决策、原生认证、同步事件、图缓存、`VERSION` 历史与 Custom API。样例场景与实际操作见 [example.md](example.md)。
 
 ## 1. 目标与边界
 
 - 所有业务接口都通过 `DEFINE API` 暴露，配合自定义 middleware（`fn::mw::auth`）和 service function（`fn::api::*`）实现。
 - 认证只使用原生 **RECORD access + WITH REFRESH**（JS SDK 前端）。Custom API 接受原生 Bearer JWT，并通过 `$auth` 建立 NGAC 上下文；不存在应用会话表或 opaque token 回退。
-- 授权使用 **NGAC（Next Generation Access Control）** 图模型，统一 `node` 表 + `assign` / `assoc` / `prohibit` 三类关系边。
+- 授权使用 **NGAC（Next Generation Access Control）** 图模型：`node` + `assign` / `assoc` / `prohibit` 三类带属性策略边，另以无属性轻量 `govern` 表达资源 object 到 OA 的固定治理关系。
 - 支持永久（`until = NONE`）与有限期（`until = 未来时间`）的授权和禁止。
-- 提供决策解释（`/ngac/explain`，定位阻塞点、展示活跃/过期证据）与完整 NGAC 图查询（`/ngac/graph`）。
+- 提供决策解释（`/ngac/explain`）、完整 NGAC 图查询（`/ngac/graph`）和版本历史（`/history/:table/:id`）。
+- 使用同步 `EVENT` 自动完成资源与图模型联动，并将资源、节点和策略边变更写入 `change_event` 时间线索引。
 - 支持平台超管跨租户，以及集团管理员对部分跨租户资源的显式配置。
 - 业务表默认 `PERMISSIONS NONE`，客户端不能直接查表；只能经 Custom API 以 definer's rights 访问。`/sql` 只用于运维导入与 bootstrap。
 
-> 范围边界：这是可运行的后台权限管理脚手架，不包含密码找回、用户删除/改密、租户删除/停用、分页、限流、审计日志持久化等生产配套；这些可在现有模型上扩展。
+> 范围边界：这是可运行的后台权限管理脚手架，不包含密码找回、用户删除/改密、租户删除/停用、分页、限流、登录/IP/User-Agent 审计等生产配套；`change_event` 只覆盖策略和资源记录，不等同于完整安全审计平台。
 
 ## 2. 总体架构
 
@@ -29,11 +30,16 @@ DEFINE API route (framework/surql/50_api_routes.surql)
         │    api::req::body('json') / api::res::body('json')
         │    fn::mw::auth()  -> 只信任 $auth，构造受信任 ctx
         ▼
-Service function fn::api::* (40/41/42/43)
+Service function fn::api::* (40/41/42/43/44)
         │  调用 helpers (30) 与 NGAC 决策引擎 (20)
         ▼
 Tables (10): group / tenant / node / resource / app_user
-             assign / assoc / prohibit（RELATION，SCHEMAFULL）
+             assign / assoc / prohibit（带属性的经典 RELATION）
+             govern（LIGHTWEIGHT）/ change_event（时间线索引）
+Synchronous EVENTs (15): 资源 <-> object/govern 联动 + 变更时间线
+        │
+        ▼
+Versioned SurrealKV: SELECT ... VERSION 读取历史快照
 ```
 
 - **路由层**（`50_api_routes.surql`）：只声明公开 `/health` 和受保护业务路由；受保护路由统一使用 `api::req::body('json'), api::res::body('json'), fn::mw::auth()` 中间件链。原生 `/signup`、`/signin` 和 SDK RPC 不属于 Custom API。
@@ -41,6 +47,8 @@ Tables (10): group / tenant / node / resource / app_user
 - **服务层**（`fn::api::*`）：参数校验、认证/管理权限检查、NGAC 决策检查、数据读写、统一响应封装。
 - **NGAC 引擎**（`20_ngac_core.surql`）：带 visited 集合和深度上限的 BFS 闭包、PReview 风格决策、解释审计。
 - **数据层**（`10_schema.surql`）：应用元数据、统一策略图、业务资源和用户；不包含 `auth_session`。
+- **事件层**（`15_events.surql`）：8 个默认同步事件在同一事务内维护 object/govern、资源投影、删除清理和 `change_event`；成功响应不依赖后续异步任务。
+- **历史服务**（`44_api_services_history.surql`）：以 `change_event` 定位版本边界，通过 `SELECT ... VERSION` 读取真实记录快照。
 
 ## 3. 文件布局与导入顺序
 
@@ -48,13 +56,16 @@ Tables (10): group / tenant / node / resource / app_user
 framework/surql/
   00_bootstrap.surql          # 创建 namespace `ngac` 与 database `main`
   05_remove_legacy_auth.surql # 幂等清理旧自定义认证路由、函数和 auth_session
-  10_schema.surql             # 表、字段、索引、RELATION 约束
+  10_schema.surql             # 表、字段、索引、LIGHTWEIGHT 与 INLINE 缓存
+  11_graph_migration.surql    # 旧资源治理边迁移、REFERENCE 缓存重建
+  15_events.surql             # 同步资源事件与 change_event 捕获
   20_ngac_core.surql          # 闭包、PC 计算、check、explain
   30_auth_authz.surql         # RECORD access、$auth middleware、管理权限与解析 helper
   40_api_services_auth.surql  # /auth/me 原生身份与上下文查询
   41_api_services_ngac.surql  # check / explain / graph + node / edge CRUD
   42_api_services_resources.surql # 业务资源 CRUD
   43_api_services_admin.surql # group / tenant / user 开通
+  44_api_services_history.surql # change_event + VERSION 历史服务
   50_api_routes.surql         # DEFINE API 路由
 
 example/seed/
@@ -63,7 +74,7 @@ example/seed/
   30_users_resources.surql    # 7 个演示账号、6 个样例资源及对应 object 节点
 ```
 
-导入顺序严格为：`00` → `05` → `10` → `20` → `30` → `40` → `41` → `42` → `43` → `50` → `example/seed/10` → `20` → `30`。本地/CI 均可直接运行 `python scripts/import_surql.py`（加 `--reset` 会先删除 `ngac` namespace 再导入）。`05` 是单向清理，旧 opaque token 不再有效。
+导入顺序严格为：`00` → `05` → `10` → `11` → `15` → `20` → `30` → `40` → `41` → `42` → `43` → `44` → `50` → `example/seed/10` → `20` → `30`。本地/CI 均可直接运行 `python scripts/import_surql.py`（加 `--reset` 会先删除 `ngac` namespace 再导入）。`05` 是单向认证清理；`11` 是幂等图迁移；`15` 必须先于业务服务和 seed 导入，使后续资源写入自动经过同一事件路径。
 
 ## 4. 数据模型
 
@@ -91,19 +102,20 @@ example/seed/
 字段：
 
 ```surql
-DEFINE TABLE node SCHEMAFULL;
+DEFINE TABLE node SCHEMAFULL INLINE EDGES 128 INLINE REFERENCES 64;
 DEFINE FIELD kind ON node TYPE string ASSERT $value IN ["user","ua","oa","object","pc"];
 DEFINE FIELD name ON node TYPE string;
 DEFINE FIELD tenant ON node TYPE option<record<tenant>>;
 DEFINE FIELD group ON node TYPE option<record<group>>;
 DEFINE FIELD sensitive ON node TYPE bool DEFAULT false;
-DEFINE FIELD resource ON node TYPE option<record>;
+DEFINE FIELD resource ON node TYPE option<record<resource>> REFERENCE DEFAULT NONE;
 DEFINE FIELD attrs ON node TYPE object FLEXIBLE DEFAULT {};
 DEFINE FIELD created_at ON node TYPE datetime DEFAULT time::now();
 DEFINE FIELD updated_at ON node TYPE option<datetime>;
 ```
 
 - `attrs` 使用 `TYPE object FLEXIBLE`，用于扩展自定义属性而不破坏 SCHEMAFULL。
+- `INLINE EDGES 128` 缓存邻接边，`INLINE REFERENCES 64` 缓存传入的 `REFERENCE` 引用；容量是内联桶阈值而非节点度数硬上限，高程度节点会自动回退索引存储。
 - 索引：`node_kind`、`node_tenant`、`node_group`、`node_resource`。
 
 ### 4.3 业务资源 `resource`
@@ -119,7 +131,7 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 | `owner` | 创建者的 `record<app_user>` |
 | `created_at` / `updated_at` | 时间戳 |
 
-创建资源时，服务端自动创建 `object` 节点并建立 `object -> assign -> oa` 边；更新资源标题会同步更新 object 节点名称；删除资源会清理其关联的策略边和 object 节点。
+资源表配置 `INLINE REFERENCES 8`，`oa` 与 `node` 都是 `REFERENCE` 字段。创建资源时 service 只写 resource 和预分配 object ID；同步 `resource_bootstrap` 事件自动创建 object 节点与 `object -> govern -> oa`。标题/类型变化由 `resource_sync_node` 同步节点投影；删除由 `resource_cleanup` 清理策略边、轻量治理边和 object 节点。`11_graph_migration.surql` 会把旧版本手工创建的 `reason = "resource governance"` ASSIGN 迁移成 `govern`。
 
 ### 4.4 应用用户 `app_user`
 
@@ -137,9 +149,11 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 
 | 表 | 方向 | 额外字段 | 语义 |
 | --- | --- | --- | --- |
-| `assign` | 子节点 → 父节点 | — | 策略层次归属：`user -> ua`、`ua -> ua/pc`、`oa -> oa/pc`、`object -> oa` |
+| `assign` | 子节点 → 父节点 | — | 策略层次归属：`user -> ua`、`ua -> ua/pc`、`oa -> oa/pc` |
 | `assoc` | `ua -> oa` | `ops`（`read/write/delete/manage` 非空子集）、`group` | 允许关联（allow） |
 | `prohibit` | `user|ua -> oa|object` | `ops`、`group` | 禁止（deny），只要活跃就覆盖所有允许 |
+
+另有一张 `govern TYPE RELATION IN node OUT node LIGHTWEIGHT`，只表达固定的 `object -> oa` 资源治理关系。轻量边不带记录值，不能声明字段或事件，规范 ID 为 `[in,out]`，重复 RELATE 同一对端点幂等。需要 `until/reason/ops/created_by` 的策略关系仍保留在三张经典关系表中，不能为了轻量化丢失语义。
 
 **有限期 / 无限期规则：**
 
@@ -153,11 +167,11 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 ### 5.1 闭包
 
 ```text
-up(node) = 从 node 出发沿“活跃”的 assign 边向上可达的所有节点（含自身）
+up(node) = 从 node 出发沿活跃 assign 与轻量 govern 向上可达的所有节点（含自身）
 ```
 
-- 只走 `until = NONE` 或 `until > now` 的 `assign` 边。
-- 使用带 `visited` 的 BFS，避免 DAG 多路径指数爆炸；决策深度上限 32，部分管理 helper 使用 64。
+- `assign` 分支只走 `until = NONE` 或 `until > now` 的边；`govern` 没有有效期字段，存在即作为固定治理关系参与闭包。
+- 两支使用图遍历后合并去重，并用带 `visited` 的 BFS 避免 DAG 多路径指数爆炸；决策深度上限 32，部分管理 helper 使用 64。
 - 从闭包中按 `kind` 提取：用户侧 `ua`、`pc`；对象侧 `oa`/`object`、`pc`。
 
 ### 5.2 `check` 决策流程（`fn::ngac::check`）
@@ -196,7 +210,7 @@ up(node) = 从 node 出发沿“活跃”的 assign 边向上可达的所有节�
 
 ### 5.4 `graph` 图审计
 
-`GET /ngac/graph[?tenant=<slug>]` 返回 `nodes`、`external_nodes`、`assign`、`assoc`、`prohibit` 及 `counts`/`scope`：
+`GET /ngac/graph[?tenant=<slug>]` 返回 `nodes`、`external_nodes`、`assign`、`assoc`、`prohibit`、`govern` 及 `counts`/`scope`：
 
 | 调用者 / 参数 | 作用域 |
 | --- | --- |
@@ -207,6 +221,17 @@ up(node) = 从 node 出发沿“活跃”的 assign 边向上可达的所有节�
 | 普通用户 | 403 |
 
 `/ngac/nodes` 与 `/resources` 列表接口同样受作用域与 NGAC 过滤：平台超管默认看全部（`?tenant=` 可限定租户）；租户管理员默认看本租户 + 所属集团共享范围；集团管理员看本集团范围。
+
+### 5.5 版本历史与审计边界
+
+`GET /history/:table/:id[?at=<RFC3339>]` 支持 `resource`、`node`、`assign`、`assoc`、`prohibit`。返回：
+
+- `revisions`：来自 `change_event` 的 CREATE/UPDATE/DELETE 时间线，每项含事件时间和建议读取边界 `snapshot_at`。
+- `current`：当前记录；已删除时为 `NONE`。
+- `snapshot`：指定 `at` 时通过 `SELECT ... VERSION` 读取的历史状态；不传 `at` 时读取历史列表生成时的最新版本。
+- `revisions[].at` 与 `snapshot_at`：各次事件时间和实际用于版本读取的时间，避免把“事件时间”误当成“提交后的版本边界”。
+
+事件发生在事务提交之前，因此实现不使用固定的 `+1ms/+1ns` 猜测偏移：第 N 次变更后的状态在第 N+1 次事件时间读取，最新变更在历史列表生成时间读取。删除前的 ASSIGN 等边也可用相同方式追溯。历史接口按记录 tenant/group 实施审计权限，普通成员和跨租户管理员均不能借版本读取越权。轻量 `govern` 不支持字段与事件，其生命周期由 resource/node 时间线覆盖，因此不在历史表白名单内。
 
 ## 6. 认证设计
 
@@ -280,7 +305,7 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 
 ## 8. Custom API 路由与服务
 
-### 8.1 路由清单（18 条 `DEFINE API`）
+### 8.1 路由清单（19 条 `DEFINE API`）
 
 前缀：`/api/ngac/main`。
 
@@ -310,10 +335,11 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 | `POST /ngac/prohibit` | 创建 PROHIBIT `{in(user|UA), out(OA|object), ops, until?, reason?, group?}` |
 | `DELETE /ngac/prohibit/:id` | 删除 PROHIBIT |
 | `GET /resources[?tenant=slug&kind=string]` | 资源列表：先按租户/集团作用域取候选，再逐条经 NGAC 读权限过滤 |
-| `POST /resources` | 创建资源 `{title, content?, kind?, oa, tenant?, group?}`，同时创建 object 节点和 `object->oa` ASSIGN；要求对 OA 有 manage 权限或对 OA 有 write 权限 |
+| `POST /resources` | 创建资源 `{title, content?, kind?, oa, tenant?, group?}`，由同步事件创建 object 节点和 `object->oa` GOVERN；要求对 OA 有 manage 权限或对 OA 有 write 权限 |
 | `GET /resources/:id` | 读资源；需 `read` 或 `manage` |
 | `PATCH /resources/:id` | 改资源；需 `write` 或 `manage` |
-| `DELETE /resources/:id` | 删资源并清理 object 节点/相关边；需 `delete` 或 `manage` |
+| `DELETE /resources/:id` | 删资源并由同步事件清理 object 节点/相关边；需 `delete` 或 `manage` |
+| `GET /history/:table/:id[?at=RFC3339]` | 资源、节点或策略边的 `change_event` 时间线和 `VERSION` 快照；按记录作用域要求审计权限 |
 | `POST /admin/groups` | 平台超管创建集团及 bootstrap 节点（PC/UA all/UA admin/OA shared + 初始 ASSIGN/ASSOC） |
 | `GET /admin/tenants` | 按调用者角色返回全部/集团/本租户列表 |
 | `POST /admin/tenants` | 平台超管创建租户及 bootstrap 节点（PC/UA all/UA admin/UA member/OA root + 初始边 + 超管 assoc） |
@@ -335,7 +361,7 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 
 常见 HTTP 状态：200（OK）、201（创建）、400（参数/格式/策略对非法）、401（原生认证失败/过期）、403（认证通过但无权限/作用域不允许）、404（节点/边/资源/租户或旧认证路由不存在）、409（重复、节点被引用、受保护节点）、500（未预期异常）。
 
-常见错误码包括：`unauthorized`、`account_unavailable`、`account_not_provisioned`、`tenant_unavailable`、`tenant_suspended`、`invalid_body`、`invalid_op`、`invalid_kind`、`invalid_node_id`、`node_not_found`、`node_exists`、`node_in_use`、`protected_node`、`invalid_assign_pair`、`invalid_assoc_pair`、`invalid_prohibit_pair`、`invalid_ops`、`invalid_until`、`edge_exists`、`edge_not_found`、`would_cycle`、`resource_not_found`、`invalid_title`、`oa_required`、`oa_scope_mismatch`、`scope_required`、`scope_mismatch`、`forbidden`、`invalid_slug`、`group_exists`、`tenant_exists`、`username_exists`、`invalid_username`、`invalid_password`、`invalid_uas`、`invalid_ua`。
+常见错误码包括：`unauthorized`、`account_unavailable`、`account_not_provisioned`、`tenant_unavailable`、`tenant_suspended`、`invalid_body`、`invalid_op`、`invalid_kind`、`invalid_node_id`、`node_not_found`、`node_exists`、`node_in_use`、`protected_node`、`invalid_assign_pair`、`invalid_assoc_pair`、`invalid_prohibit_pair`、`invalid_ops`、`invalid_until`、`edge_exists`、`edge_not_found`、`would_cycle`、`resource_not_found`、`invalid_title`、`oa_required`、`oa_scope_mismatch`、`scope_required`、`scope_mismatch`、`forbidden`、`invalid_history_table`、`invalid_record_id`、`invalid_timestamp`、`history_not_found`、`invalid_slug`、`group_exists`、`tenant_exists`、`username_exists`、`invalid_username`、`invalid_password`、`invalid_uas`、`invalid_ua`。
 
 ### 8.3 资源创建与权限
 
@@ -343,6 +369,21 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 - 租户资源：OA 必须属于同一租户；集团资源（`tenant = NONE`）：OA 必须是同一集团的集团级 OA（`tenant = NONE AND group = 目标集团`）。
 - 创建权限：`can_manage_node(ctx, oa_node)`（平台超管/对应租户或集团管理员）**或** NGAC `fn::resource::can_write(ctx.user_node, oa_node)`（对 OA 的 write/manage 允许）。因此普通成员若对 OA 有 write 权限也可以创建资源，但不能删除（除非有 delete/manage）。
 - 列表不返回未授权资源：`resource_list` 先按作用域取候选，再对每条资源调用 `fn::resource::can_read`（`read` 或 `manage`）。
+
+### 8.4 同步事件、缓存与版本存储
+
+`15_events.surql` 包含 1 个历史捕获函数和 8 个同步事件：
+
+| 事件 | 职责 |
+| --- | --- |
+| `resource_bootstrap` | CREATE resource 后创建 object 与 `object -> govern -> oa` |
+| `resource_sync_node` | 标题/类型变化同步 object 投影 |
+| `resource_cleanup` | 删除资源的三类策略边、govern 和 object |
+| `node_change_event` | 捕获 node CREATE/UPDATE/DELETE |
+| `resource_change_event` | 捕获 resource CREATE/UPDATE/DELETE |
+| `assign_change_event` / `assoc_change_event` / `prohibit_change_event` | 捕获三类策略边变更 |
+
+所有授权关键事件均保持默认同步语义，没有使用 `ASYNC`；API 成功即表示图联动和时间线已在同一事务中完成。版本历史必须启动 `surrealkv://...?...versioned=true`；SurrealDB 4.0.0 的 memory/SurrealMX 不提供本实现所需的 `VERSION` 读取。内联配置只优化常见低/中度节点的局部访问，超桶自动回退，不保证每次查询都命中缓存，也不等于全局性能基准。
 
 ## 9. SurrealDB 4.0.0 实现注意事项（已落到代码）
 
@@ -353,12 +394,12 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 5. **`type::table()` 返回 `table` 类型而非字符串**：不能用 `type::table($v) = "node"` 做等值判断；代码用 `<string>$v` 前缀（如 `node:` / `app_user:` / `resource:`）判断。
 6. **自动生成 record key 不含连字符**：`rand::uuid::v7()` 的连字符会触发 SurrealDB record ID 反引号转义，因此资源 object 节点和默认节点 key 使用去掉 `-` 的 UUID。
 7. **多方法路由块语法**：`DEFINE API OVERWRITE '/path' FOR any PERMISSIONS FULL FOR get ... MIDDLEWARE ... PERMISSIONS FULL THEN { ... } FOR post ...;`。
-8. **服务端启动建议**：`surreal start memory --bind 127.0.0.1:18000 --user root --pass root --log warn --deny-arbitrary-query record,guest`（`--deny-arbitrary-query` 用于降低误用任意查询的风险；业务表权限本身为 `NONE`）。
+8. **服务端启动**：`surreal start "surrealkv://ngac-data?versioned=true" --bind 127.0.0.1:18000 --user root --pass root --log warn --deny-arbitrary-query record,guest`。`--deny-arbitrary-query` 用于降低误用任意查询的风险；`versioned=true` 是历史接口的硬性前提。CI 改用 Runner 临时目录，不保留 Action 结束后的数据。
 
 ## 10. 扩展指南
 
-- **新增业务资源域**：沿用 `resource` + `object` 节点 + `object -> oa` 的 1:1 模式；或新增独立业务表并在服务函数中调用 `fn::ngac::check`/`fn::resource::can_*` 判定权限。
-- **新增接口**：在 `41/42/43` 中定义 `fn::api::xxx($req: object) -> object`（接收 `$req.context.ctx`），在 `50_api_routes.surql` 中用 `DEFINE API OVERWRITE` 挂载，受保护路由 middleware 链保持 `api::req::body('json'), api::res::body('json'), fn::mw::auth()`。
+- **新增业务资源域**：沿用 `resource` + `object` 节点 + 轻量 `object -> govern -> oa` 的 1:1 模式；或新增独立业务表并在服务函数中调用 `fn::ngac::check`/`fn::resource::can_*` 判定权限。新增资源表若需历史，应同步增加 timeline 事件和受控表白名单。
+- **新增接口**：在 `41/42/43/44` 中定义 `fn::api::xxx($req: object) -> object`（接收 `$req.context.ctx`），在 `50_api_routes.surql` 中用 `DEFINE API OVERWRITE` 挂载，受保护路由 middleware 链保持 `api::req::body('json'), api::res::body('json'), fn::mw::auth()`。
 - **新增操作类型**：目前 `ops` 支持 `read/write/delete/manage`；如新增 `approve`，需同步扩展 `20` 中 `$op IN [...]` 校验、`30` `fn::ops::valid`、以及服务层的 op 校验。
 - **调整 TTL**：原生 access 与 grant/session 的过期时间统一定义在 `30_auth_authz.surql` 的 `DEFINE ACCESS app_user ... DURATION FOR TOKEN ... FOR GRANT ... FOR SESSION ...`。
 - **接入真实组织**：用 `/admin/groups`、`/admin/tenants`、`/admin/users` 创建租户与账号后，再通过节点/边接口按真实部门（UA）、文档域（OA）、资源目录（object）和策略类（PC）录入策略即可。

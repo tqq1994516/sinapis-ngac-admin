@@ -148,18 +148,8 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_create($req: object) -> object {
     oa = $oa_node,
     node = $obj_node,
     owner = $ctx.user_id;
-  CREATE ONLY $obj_node SET
-    kind = "object",
-    name = string::trim($title),
-    tenant = $tenant_id,
-    group = $group_id,
-    sensitive = $oa_rec.sensitive,
-    resource = $res.id,
-    attrs = { resource_kind: $rkind };
-  RELATE $obj_node->assign->$oa_node SET
-    reason = "resource governance",
-    created_by = $ctx.user_id;
 
+  -- resource_bootstrap synchronously creates the paired object and GOVERN edge.
   RETURN fn::http::ok(201, {
     resource: $res,
     node: SELECT * FROM ONLY $obj_node
@@ -252,7 +242,7 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_update($req: object) -> object {
     content = $content,
     kind = $rkind,
     updated_at = time::now();
-  UPDATE $res.node SET name = $title, updated_at = time::now();
+  -- resource_sync_node updates the object-node projection automatically.
   RETURN fn::http::ok(200, fn::util::one($updated));
 };
 
@@ -269,10 +259,7 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_delete($req: object) -> object {
       reason: $d.reason
     });
   };
-  DELETE assign WHERE in = $res.node OR out = $res.node;
-  DELETE assoc WHERE in = $res.node OR out = $res.node;
-  DELETE prohibit WHERE in = $res.node OR out = $res.node;
-  DELETE $res.node;
+  -- resource_cleanup removes policy incidents, GOVERN and the object node.
   DELETE $res_id;
   RETURN fn::http::ok(200, { deleted: true, id: $res_id, node: $res.node });
 };

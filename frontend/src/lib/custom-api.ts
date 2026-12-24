@@ -143,12 +143,14 @@ export interface GraphResponse {
     assign?: number;
     assoc?: number;
     prohibit?: number;
+    govern?: number;
   };
   nodes: Array<Record<string, unknown>>;
   edges?: Array<Record<string, unknown>>;
   assign?: Array<Record<string, unknown>>;
   assoc?: Array<Record<string, unknown>>;
   prohibit?: Array<Record<string, unknown>>;
+  govern?: Array<Record<string, unknown>>;
   [key: string]: unknown;
 }
 

@@ -39,12 +39,15 @@ ROOT = Path(__file__).resolve().parent.parent
 FRAMEWORK_FILES = [
     "05_remove_legacy_auth.surql",
     "10_schema.surql",
+    "11_graph_migration.surql",
+    "15_events.surql",
     "20_ngac_core.surql",
     "30_auth_authz.surql",
     "40_api_services_auth.surql",
     "41_api_services_ngac.surql",
     "42_api_services_resources.surql",
     "43_api_services_admin.surql",
+    "44_api_services_history.surql",
     "50_api_routes.surql",
 ]
 

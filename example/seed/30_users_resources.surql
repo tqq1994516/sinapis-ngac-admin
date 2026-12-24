@@ -72,7 +72,8 @@ CREATE ONLY app_user:eve SET
   node = node:u_eve;
 
 -- ---------------------------------------------------------------------------
--- Business resources + paired object nodes + object -> OA ASSIGN edges
+-- Business resources. Synchronous events create paired object nodes and
+-- lightweight object -> OA GOVERN edges automatically.
 -- ---------------------------------------------------------------------------
 CREATE ONLY resource:res_acme_handbook SET
   title = "Acme Product Handbook",
@@ -83,16 +84,6 @@ CREATE ONLY resource:res_acme_handbook SET
   oa = node:oa_acme_docs,
   node = node:obj_acme_handbook,
   owner = app_user:alice;
-CREATE ONLY node:obj_acme_handbook SET
-  kind = "object",
-  name = "Acme Product Handbook",
-  tenant = tenant:acme,
-  group = group:nova,
-  resource = resource:res_acme_handbook,
-  attrs = { resource_kind: "document" };
-RELATE node:obj_acme_handbook->assign->node:oa_acme_docs
-  SET reason = "resource governance";
-
 CREATE ONLY resource:res_acme_salary SET
   title = "Acme 2026 Salary Sheet",
   content = "Confidential compensation table for Acme employees.",
@@ -102,17 +93,6 @@ CREATE ONLY resource:res_acme_salary SET
   oa = node:oa_acme_salary,
   node = node:obj_acme_salary,
   owner = app_user:carol;
-CREATE ONLY node:obj_acme_salary SET
-  kind = "object",
-  name = "Acme 2026 Salary Sheet",
-  tenant = tenant:acme,
-  group = group:nova,
-  sensitive = true,
-  resource = resource:res_acme_salary,
-  attrs = { resource_kind: "salary" };
-RELATE node:obj_acme_salary->assign->node:oa_acme_salary
-  SET reason = "resource governance";
-
 CREATE ONLY resource:res_acme_restricted SET
   title = "Acme Restricted Audit Report",
   content = "Restricted audit findings requiring the restricted policy class.",
@@ -122,17 +102,6 @@ CREATE ONLY resource:res_acme_restricted SET
   oa = node:oa_acme_restricted,
   node = node:obj_acme_restricted,
   owner = app_user:carol;
-CREATE ONLY node:obj_acme_restricted SET
-  kind = "object",
-  name = "Acme Restricted Audit Report",
-  tenant = tenant:acme,
-  group = group:nova,
-  sensitive = true,
-  resource = resource:res_acme_restricted,
-  attrs = { resource_kind: "report" };
-RELATE node:obj_acme_restricted->assign->node:oa_acme_restricted
-  SET reason = "resource governance";
-
 CREATE ONLY resource:res_globex_runbook SET
   title = "Globex Operations Runbook",
   content = "Day-to-day operations runbook for Globex.",
@@ -142,16 +111,6 @@ CREATE ONLY resource:res_globex_runbook SET
   oa = node:oa_globex_general,
   node = node:obj_globex_runbook,
   owner = app_user:eve;
-CREATE ONLY node:obj_globex_runbook SET
-  kind = "object",
-  name = "Globex Operations Runbook",
-  tenant = tenant:globex,
-  group = group:nova,
-  resource = resource:res_globex_runbook,
-  attrs = { resource_kind: "document" };
-RELATE node:obj_globex_runbook->assign->node:oa_globex_general
-  SET reason = "resource governance";
-
 CREATE ONLY resource:res_globex_salary SET
   title = "Globex 2026 Salary Sheet",
   content = "Confidential compensation table for Globex employees.",
@@ -161,17 +120,6 @@ CREATE ONLY resource:res_globex_salary SET
   oa = node:oa_globex_salary,
   node = node:obj_globex_salary,
   owner = app_user:eve;
-CREATE ONLY node:obj_globex_salary SET
-  kind = "object",
-  name = "Globex 2026 Salary Sheet",
-  tenant = tenant:globex,
-  group = group:nova,
-  sensitive = true,
-  resource = resource:res_globex_salary,
-  attrs = { resource_kind: "salary" };
-RELATE node:obj_globex_salary->assign->node:oa_globex_salary
-  SET reason = "resource governance";
-
 CREATE ONLY resource:res_nova_shared SET
   title = "Nova Group Security Baseline",
   content = "Shared security baseline readable by Acme and Globex members.",
@@ -181,11 +129,3 @@ CREATE ONLY resource:res_nova_shared SET
   oa = node:oa_group_nova_shared,
   node = node:obj_nova_shared,
   owner = app_user:grace;
-CREATE ONLY node:obj_nova_shared SET
-  kind = "object",
-  name = "Nova Group Security Baseline",
-  group = group:nova,
-  resource = resource:res_nova_shared,
-  attrs = { resource_kind: "policy" };
-RELATE node:obj_nova_shared->assign->node:oa_group_nova_shared
-  SET reason = "resource governance";

@@ -67,7 +67,7 @@ await db.invalidate();  // 当前 SDK 连接立即退出认证状态
 - 当前身份：`GET /auth/me`，返回原生 `$auth` 对应的 `context` 与 `user`，不包含应用会话字段。
 - 资源中心：`GET /resources`、`POST /resources`、`DELETE /resources/:id`。
 - 权限诊断：`POST /ngac/check`；管理员可调用 `POST /ngac/explain` 查看阻塞点与证据。
-- 图审计：`GET /ngac/graph`，平台超管可留空 tenant 查询全图。
+- 图审计：`GET /ngac/graph`，平台超管可留空 tenant 查询全图；统计面板同时展示 ASSIGN、ASSOC、PROHIBIT 与轻量 GOVERN。
 - 最近响应面板展示每次业务请求的真实 JSON，便于对照 SurQL 函数调试。
 
 ## 验证
@@ -85,7 +85,7 @@ npm run test:sdk   # 真实 WebSocket SDK + HTTP Custom API 全链路
 
 ## GitHub Pages 部署
 
-仓库根目录的 `.github/workflows/pages.yml` 会在推送到 `main` 分支的相关变更后自动运行，也可在 Actions 中手动执行。工作流会启动**临时内存 SurrealDB**、导入框架和样例数据、运行真实 JS SDK/Custom API smoke，随后停止数据库并发布静态前端。因此，只要求 Action 阶段验证前端可用时，**不需要部署持久数据库，也不需要配置任何仓库变量**。
+仓库根目录的 `.github/workflows/pages.yml` 会在推送到 `main` 分支的相关变更后自动运行，也可在 Actions 中手动执行。工作流会在 Runner 临时目录启动 **versioned SurrealKV**、导入框架和样例数据、运行真实 JS SDK/Custom API smoke，随后停止数据库并发布静态前端。因此，只要求 Action 阶段验证前端可用时，**不需要部署持久数据库，也不需要配置任何仓库变量**。
 
 1. 将项目推送到 GitHub，默认发布分支为 `main`；使用其他分支时需修改 workflow 的 `branches`。
 2. 打开仓库 **Settings → Pages**，在 **Build and deployment → Source** 选择 **GitHub Actions**。

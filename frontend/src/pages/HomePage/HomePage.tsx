@@ -309,9 +309,7 @@ export default function HomePage() {
   }
 
   const expiry = accessTokenExpiry(tokens?.access);
-  const graphCounts = graph?.counts as
-    | { nodes?: number; assign?: number; assoc?: number; prohibit?: number }
-    | undefined;
+  const graphCounts = graph?.counts;
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-800">
@@ -679,12 +677,13 @@ export default function HomePage() {
                   </button>
                 </div>
                 {graph && graphCounts && (
-                  <div className="mt-5 grid grid-cols-4 gap-2 text-center">
+                  <div className="mt-5 grid grid-cols-5 gap-2 text-center">
                     {[
                       ["节点", graphCounts.nodes],
                       ["ASSIGN", graphCounts.assign],
                       ["ASSOC", graphCounts.assoc],
                       ["禁止", graphCounts.prohibit],
+                      ["GOVERN", graphCounts.govern],
                     ].map(([label, value]) => (
                       <div key={label} className="rounded-lg bg-slate-50 p-3">
                         <div className="text-xl font-bold text-slate-900">{value ?? 0}</div>
@@ -693,7 +692,7 @@ export default function HomePage() {
                     ))}
                   </div>
                 )}
-                <p className="mt-5 text-xs leading-5 text-slate-500">完整节点和边数据保留在右侧响应面板。普通成员只能读取自己被授权的图作用域，管理接口不会绕过 NGAC。</p>
+                <p className="mt-5 text-xs leading-5 text-slate-500">完整节点和边数据保留在右侧响应面板。普通成员不能调用图审计，管理接口也不会绕过 NGAC。</p>
               </section>
 
               <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">

@@ -18,10 +18,17 @@ DEFINE FUNCTION OVERWRITE fn::ngac::up_rec($frontier: array, $visited: array, $d
   IF $depth >= $max_depth OR array::len($frontier) = 0 {
     RETURN $visited;
   };
-  LET $next = array::flatten(
-    SELECT VALUE out FROM assign
-    WHERE in IN $frontier AND (until = NONE OR until > time::now())
+  -- Graph idioms consume INLINE EDGES caches; indexed adjacency remains the
+  -- automatic fallback beyond bucket capacity. Classic ASSIGN keeps its finite
+  -- validity predicate, while lightweight GOVERN is always active.
+  LET $assigned = array::flatten(
+    SELECT VALUE ->(assign WHERE until = NONE OR until > time::now())->node
+    FROM node WHERE id IN $frontier
   );
+  LET $governed = array::flatten(
+    SELECT VALUE ->govern->node FROM node WHERE id IN $frontier
+  );
+  LET $next = array::union($assigned, $governed);
   LET $fresh = array::complement(array::distinct($next), $visited);
   IF array::len($fresh) = 0 {
     RETURN $visited;

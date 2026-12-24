@@ -33,7 +33,7 @@ group:nova（Nova Group）
     用户：grace（集团管理员）；平台级节点 ua_platform_superadmin / u_superadmin / superadmin
 ```
 
-资源与 object 节点（每个资源 1:1 绑定一个 `object` 节点，再 `assign` 到治理 OA）：
+资源与 object 节点（每个资源 1:1 绑定一个 `object` 节点，再通过轻量 `govern` 指向治理 OA）：
 
 | 资源 | object 节点 | 治理 OA | 租户/集团 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -67,7 +67,11 @@ group:nova（Nova Group）
 - Globex：`ua_globex_all -> pc_globex`；`ua_globex_admin/member -> ua_globex_all`；`oa_globex_root -> pc_globex`；`oa_globex_general -> oa_globex_root`；`oa_globex_salary -> pc_globex`。
 - 用户成员关系：alice -> member + finance；bob -> member + temp（`until = now + 10d`）；carol -> acme admin；grace -> group nova admin；dave -> globex member；eve -> globex admin；superadmin -> platform superadmin。
 
-### 3.2 ASSOC（允许）与 PROHIBIT（禁止）
+### 3.2 GOVERN（资源治理轻量边）
+
+6 个资源分别由同步 `resource_bootstrap` 事件建立一条 `object -> govern -> oa`。`govern` 是 `LIGHTWEIGHT` 关系，不带 `until/reason/ops`，规范 ID 为 `[in,out]`，重复 RELATE 幂等。它只负责把对象接入 OA 树；允许、禁止和有限期语义仍由下面的经典策略边表达。
+
+### 3.3 ASSOC（允许）与 PROHIBIT（禁止）
 
 | 主体 | 边 | 操作 | 有效期/说明 |
 | --- | --- | --- | --- |
@@ -224,7 +228,7 @@ curl -sS "$BASE/ngac/graph" -H "Authorization: Bearer $GRACE"
 curl -sS "$BASE/ngac/graph?tenant=globex" -H "Authorization: Bearer $GRACE"
 ```
 
-返回结构：`scope`（`all` / `tenant` / `group`）、`counts`（`nodes`、`scope_nodes`、`external_nodes`、`assign`、`assoc`、`prohibit`）、`nodes`、`external_nodes`、`assign`、`assoc`、`prohibit`。
+返回结构：`scope`（`all` / `tenant` / `group`）、`counts`（`nodes`、`scope_nodes`、`external_nodes`、`assign`、`assoc`、`prohibit`、`govern`）、`nodes`、`external_nodes`、`assign`、`assoc`、`prohibit`、`govern`。
 
 ### 5.4 节点 CRUD
 
@@ -240,7 +244,7 @@ curl -sS -X PATCH "$BASE/ngac/nodes/ua_acme_docs_editor" \
   -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
   -d '{"name":"Docs Editor v2","attrs":{"team":"docs","level":2}}'
 
-# 删除（若仍被 assign/assoc/prohibit/resource/app_user 引用，返回 409 node_in_use）
+# 删除（若仍被 assign/assoc/prohibit/govern/resource/app_user 引用，返回 409 node_in_use）
 curl -sS -X DELETE "$BASE/ngac/nodes/ua_acme_docs_editor" -H "Authorization: Bearer $CAROL"
 ```
 
@@ -274,7 +278,7 @@ curl -sS -X DELETE "$BASE/ngac/prohibit/<prohibit_id>" -H "Authorization: Bearer
 ### 5.6 业务资源 CRUD 与鉴权
 
 ```bash
-# carol 在 docs OA 下创建资源（自动生成 object 节点并 assign 到 oa_acme_docs）
+# carol 在 docs OA 下创建资源（同步事件自动生成 object 节点并 govern 到 oa_acme_docs）
 curl -sS -X POST "$BASE/resources" \
   -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
   -d '{"title":"Acme Release Notes","content":"v1","oa":"node:oa_acme_docs","tenant":"acme"}'
@@ -292,7 +296,28 @@ curl -sS -X DELETE "$BASE/resources/<resource_id>" -H "Authorization: Bearer $CA
 - Bob 对 docs OA 的 read 永久禁止、write 有限期禁止，读取/更新资源都返回 403 `forbidden`，`details.reason = "prohibition"`。
 - `GET /resources` 只返回当前用户 NGAC 可读的资源：Alice 看不到 `res_acme_restricted`（PC 未覆盖），也看不到 Globex 资源；Carol 看不到 Globex 资源；Grace 默认只看到集团共享资源 `res_nova_shared`；Superadmin 能看到全部租户资源。
 
-### 5.7 管理接口与租户开通
+### 5.7 变更时间线与 VERSION 历史快照
+
+```bash
+# 查看 handbook 的变更时间线、当前记录和最新版本快照
+HISTORY=$(curl -sS "$BASE/history/resource/res_acme_handbook" \
+  -H "Authorization: Bearer $CAROL")
+echo "$HISTORY" | python -m json.tool
+
+# 取第一个 revision 给出的稳定读取边界，读取创建后的版本
+AT=$(echo "$HISTORY" | python -c 'import sys,json; print(json.load(sys.stdin)["data"]["revisions"][0]["snapshot_at"])')
+curl -sS --get "$BASE/history/resource/res_acme_handbook" \
+  --data-urlencode "at=$AT" -H "Authorization: Bearer $CAROL" | python -m json.tool
+
+# 同样可追溯策略边；使用创建 ASSIGN 时返回的完整 id 或短 id
+curl -sS "$BASE/history/assign/<assign_id>" -H "Authorization: Bearer $CAROL"
+```
+
+支持的历史表为 `resource/node/assign/assoc/prohibit`。每个 `revisions[i].snapshot_at` 是读取该次变更后状态的推荐边界；`snapshot` 才是记录内容，`change_event` 本身只保存索引和元数据。资源删除后，`current` 和最新 `snapshot` 为空，但传删除前的 revision 边界仍能读到旧版本。Alice 等普通成员调用历史接口返回 403，Carol 不能读取 Globex 历史。
+
+> 事件时间早于事务最终提交，不要自行对事件时间固定加 `1ms` 或 `1ns`。请使用响应提供的 `snapshot_at`；没有更多 revision 时，接口使用历史列表生成时间读取最新状态。
+
+### 5.8 管理接口与租户开通
 
 ```bash
 # 平台超管创建集团（自动创建 pc_group_<slug>、ua_group_<slug>_all/admin、oa_group_<slug>_shared 及初始边）
@@ -332,7 +357,7 @@ curl -sS -X POST "$ORIGIN/signin" \
 
 ```powershell
 # PowerShell（Windows）
-surreal start memory --bind 127.0.0.1:18000 --user root --pass root `
+surreal start "surrealkv://ngac-data?versioned=true" --bind 127.0.0.1:18000 --user root --pass root `
   --log warn --deny-arbitrary-query record,guest
 
 # 另开一个终端进入项目根目录
@@ -343,7 +368,7 @@ python scripts\e2e_test.py              # 原生 Bearer JWT 端到端验证
 
 ```bash
 # Bash（Linux/macOS）
-surreal start memory --bind 127.0.0.1:18000 --user root --pass root \
+surreal start "surrealkv://ngac-data?versioned=true" --bind 127.0.0.1:18000 --user root --pass root \
   --log warn --deny-arbitrary-query record,guest &
 
 python scripts/import_surql.py
@@ -351,7 +376,9 @@ python scripts/validate_data.py
 python scripts/e2e_test.py
 ```
 
-数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1 及治理 ASSIGN 完整、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc 等。
+> 必须启用 versioned SurrealKV 才能运行历史校验。内存引擎可运行普通鉴权和 CRUD，但无法提供本项目使用的 `SELECT ... VERSION` 能力。
+
+数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边及旧治理 ASSIGN 已清零、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc，并验证图遍历/反向引用内联缓存命中、创建前版本为空、创建后版本可读以及样例资源时间线完整。
 
 ### 6.2 端到端测试覆盖（`scripts/e2e_test.py`）
 
@@ -360,7 +387,8 @@ python scripts/e2e_test.py
 - 审计：`explain` 缺失 PC 阻塞点、活跃禁止边、有限期禁止 `until`、过期关联证据、允许决策无阻塞点、解释接口的管理权限。
 - 图：租户图、集团作用域图、超管全量图、普通用户 403、跨租户管理员 403、不存在租户 404。
 - CRUD：节点增删改查与重复/非法 kind/受保护节点；ASSIGN/ASSOC/PROHIBIT 永久与有限期创建、重复冲突、非法策略对、非法 `until`、删除、节点引用保护；租户管理员跨租户边 403；集团管理员集团级节点与部分跨租户 ASSOC。
-- 资源：创建生成无连字符 object id、读/更新/删除、Alice 创建与删除边界、Bob prohibition 拒绝、列表 NGAC 过滤、Globex/Acme 隔离、集团共享资源。
+- 资源：创建生成无连字符 object id、同步事件更新节点、读/更新/删除、Alice 创建与删除边界、Bob prohibition 拒绝、列表 NGAC 过滤、Globex/Acme 隔离、集团共享资源。
+- 事件与历史：资源 v1/v2 快照、object 独立时间线、ASSIGN 创建/删除及删除前快照、资源删除后追溯、轻量边自动清理、普通用户与跨租户 403、非法表/时间参数 400。
 - 管理：集团/租户/用户开通、重复冲突、角色列表作用域、新租户管理员原生登录并管理本租户、跨租户用户开通拒绝、超管跨租户节点、旧会话清理接口不存在。
 
 ## 7. 适配真实企业的建议
