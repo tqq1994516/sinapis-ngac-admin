@@ -534,7 +534,7 @@ python scripts/e2e_test.py
 
 > 必须启用 versioned SurrealKV 才能运行历史校验。启动 URI 的 `retention=90d` 默认保留 90 天历史版本，由 compaction 回收过期快照，不是精确到秒的表 TTL，也不会删除普通 `change_event` 行。内存引擎可运行普通鉴权、标签和 CRUD，但无法提供本项目使用的 `SELECT ... VERSION` 能力。
 
-数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边及旧治理 ASSIGN 已清零、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、30 条 API，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record` 标量边界和原生类型请求队列一致性。
+数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、30 条 API，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record` 标量边界和原生类型请求队列一致性。
 
 ### 6.2 端到端测试覆盖（`scripts/e2e_test.py`）
 

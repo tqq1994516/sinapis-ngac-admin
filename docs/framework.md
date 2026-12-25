@@ -60,7 +60,6 @@ Versioned SurrealKV: SELECT ... VERSION + retention=90d
 framework/surql/
   00_bootstrap.surql          # 创建 namespace `ngac` 与 database `main`
   10_schema.surql             # 表、字段、索引、LIGHTWEIGHT 与 INLINE 缓存
-  11_graph_migration.surql    # 旧资源治理边迁移、REFERENCE 缓存重建
   12_tag_schema.surql         # 类型、标签定义、接口和实体标签关系
   15_events.surql             # 同步资源事件与 change_event 捕获
   20_ngac_core.surql          # 闭包、PC 计算、check、explain
@@ -73,7 +72,6 @@ framework/surql/
   44_api_services_history.surql # change_event + VERSION 历史服务
   45_api_services_tags.surql  # 标签注册、实体值、接口和 selector 服务
   46_graphql_readonly.surql   # GraphQL 只读视图、$auth 上下文与 Schema 白名单
-  46_graphql_readonly.surql   # GraphQL 只读视图与 Schema 白名单
   47_type_ddl.surql           # 原生类型（DEFINE TYPE）请求队列
   50_api_routes.surql         # 30 条 DEFINE API 路由
 
@@ -84,7 +82,7 @@ example/seed/
   40_typed_tags.surql         # 10 个命名类型、13 个标签定义与 17 条标签值
 ```
 
-导入顺序严格为：`00` → `10` → `11` → `12` → `15` → `20` → `25` → `30` → `40` → `41` → `42` → `43` → `44` → `45` → `46` → `50` → `example/seed/10` → `20` → `30` → `40`。本地/CI 均可直接运行 `python scripts/import_surql.py`（加 `--reset` 会先删除 `ngac` namespace 再导入）。`11` 是幂等图迁移；`15` 必须先于业务服务和 seed 导入；`12/25/45` 必须先于标签样例，使 `40_typed_tags.surql` 通过正式 `fn::tag::write` 校验路径写值；`46` 必须晚于 `42/45`，因为视图权限表达式引用资源与标签读判定函数。
+导入顺序严格为：`00` → `10` → `12` → `15` → `20` → `25` → `30` → `40` → `41` → `42` → `43` → `44` → `45` → `46` → `47` → `50` → `example/seed/10` → `20` → `30` → `40`。本地/CI 均可直接运行 `python scripts/import_surql.py`（加 `--reset` 会先删除 `ngac` namespace 再导入）。所有文件只描述当前状态，不含历史数据迁移；`15` 必须先于业务服务和 seed 导入；`12/25/45` 必须先于标签样例，使 `40_typed_tags.surql` 通过正式 `fn::tag::write` 校验路径写值；`46` 必须晚于 `42/45`，因为视图权限表达式引用资源与标签读判定函数；`47` 必须晚于 `30`，其队列函数复用管理权限 helper。
 
 ## 4. 数据模型
 
@@ -141,7 +139,7 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 | `owner` | 创建者的 `record<app_user>` |
 | `created_at` / `updated_at` | 时间戳 |
 
-资源表配置 `INLINE REFERENCES 8`，`oa` 与 `node` 都是 `REFERENCE` 字段。创建资源时 service 只写 resource 和预分配 object ID；同步 `resource_bootstrap` 事件自动创建 object 节点与 `object -> govern -> oa`。标题/类型变化由 `resource_sync_node` 同步节点投影；删除由 `resource_cleanup` 清理策略边、轻量治理边和 object 节点。`11_graph_migration.surql` 会把旧版本手工创建的 `reason = "resource governance"` ASSIGN 迁移成 `govern`。
+资源表配置 `INLINE REFERENCES 8`，`oa` 与 `node` 都是 `REFERENCE` 字段。创建资源时 service 只写 resource 和预分配 object ID；同步 `resource_bootstrap` 事件自动创建 object 节点与 `object -> govern -> oa`。标题/类型变化由 `resource_sync_node` 同步节点投影；删除由 `resource_cleanup` 清理策略边、轻量治理边和 object 节点。轻量边 `govern` 由事件直接创建，schema 中不保留任何历史数据迁移逻辑。
 
 ### 4.4 应用用户 `app_user`
 

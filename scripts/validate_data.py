@@ -274,8 +274,6 @@ def main() -> int:
     check(len(governs) == len(resources), "each resource has exactly one lightweight governance edge")
     check(all(str(e.get("id", "")).startswith("govern:[") for e in governs),
           "lightweight governance edges use canonical idempotent [in, out] IDs", governs)
-    check(not any(e.get("reason") == "resource governance" for e in assigns),
-          "legacy property-bearing resource governance ASSIGN edges are absent")
 
     # --- users have NGAC nodes and memberships --------------------------------
     user_errors = []

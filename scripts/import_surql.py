@@ -38,7 +38,6 @@ DB = os.environ.get("SURREAL_DB", "main")
 ROOT = Path(__file__).resolve().parent.parent
 FRAMEWORK_FILES = [
     "10_schema.surql",
-    "11_graph_migration.surql",
     "12_tag_schema.surql",
     "15_events.surql",
     "20_ngac_core.surql",

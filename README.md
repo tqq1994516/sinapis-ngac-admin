@@ -14,7 +14,6 @@
 ├── framework/surql/
 │   ├── 00_bootstrap.surql          # namespace / database 初始化
 │   ├── 10_schema.surql             # 表、字段、索引、LIGHTWEIGHT 与 INLINE 缓存
-│   ├── 11_graph_migration.surql    # 旧资源治理 ASSIGN -> GOVERN 幂等迁移
 │   ├── 12_tag_schema.surql         # 类型、标签、接口与实体标签关系
 │   ├── 15_events.surql             # 同步资源生命周期事件与 change_event 时间线
 │   ├── 20_ngac_core.surql          # NGAC 闭包、决策、explain 核心函数
@@ -242,7 +241,7 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 
 ## 测试与 CI
 
-- `python scripts/import_surql.py [--reset]`：按 schema → graph migration → tag schema/events → NGAC/tag core → auth → services → routes → seed 顺序导入。
+- `python scripts/import_surql.py [--reset]`：按 schema → tag schema/events → NGAC/tag core → auth → services → routes → seed 顺序导入，每条都是可重复执行的当前状态。
 - `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生认证边界和标签类型/值。
 - `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照，以及标签递归校验、日期/引用标量、默认值、接口、selector、原生类型请求队列和权限隔离。
 - `python scripts/apply_types.py [--dry-run]`：用 **root 会话**把已批准的 `DEFINE TYPE` 请求落库；record 用户无法执行 DDL，这是唯一入口。
@@ -260,6 +259,6 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 
 ## 升级与安全说明
 
-- `11_graph_migration.surql` 会把旧 `reason = "resource governance"` 的 `object -> assign -> oa` 迁移为轻量 `govern`，并重建 `REFERENCE` 反向引用缓存；执行前仍建议备份。历史只对新存储支持范围内的版本可读，切换引擎不会凭空补出旧快照；90 天保留期也只影响版本快照，不清理 `change_event` 普通记录。
+- 工程只保留当前状态的 SurQL，不再携带历史数据迁移脚本；升级已有实例请先备份再按新 schema 重建或自行编写一次性脚本。历史只对新存储支持范围内的版本可读，切换引擎不会凭空补出旧快照；90 天保留期也只影响版本快照，不清理 `change_event` 普通记录。
 - 生产环境请替换演示密码、启用 TLS、修改 root 凭据，并限制 `/sql` 管理面访问。
 - 样例公开 SIGNUP 默认开通为 Acme 成员，仅用于演示；生产应改为邀请或管理员审核开通。
