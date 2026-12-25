@@ -1,0 +1,30 @@
+[package]
+name = "ngac_ext_probe"
+version = "0.1.0"
+edition = "2024"
+description = "Proof-of-chain Surrealism guest: pure exports plus one transaction export that runs arbitrary SurrealQL"
+publish = false
+
+# Standalone on purpose: this crate is not a member of the main workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+# Pinned to the SDK/ABI the 4.0.0 server knows (ABI 4/5). Bumping either crate
+# changes the exports manifest's Kind blobs, so exports.toml must be regenerated.
+surrealism = "=0.7.0"
+# `cbor` is not optional in practice: the published `SurrealValue` derive emits
+# `from_cbor`, so building `surrealdb-types` without that feature fails with
+# E0407/E0425 inside the crate itself.
+surrealdb-types = { version = "=4.0.0", features = ["cbor"] }
+# And the derive has to stay on the same minor: `surrealdb-types 4.0.0` accepts
+# `^4.0.0`, which resolves to 4.1.x, whose derive no longer compiles against the
+# 4.0.0 runtime. Pinning it here is the only way to hold the pair together.
+surrealdb-types-derive = "=4.0.0"
+
+[profile.release]
+opt-level = "s"
+lto = true

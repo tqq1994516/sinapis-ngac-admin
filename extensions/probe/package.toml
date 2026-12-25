@@ -1,0 +1,10 @@
+target = "rust"
+abi = 4
+
+[package]
+organisation = "sinapis"
+name = "ngac_ext_probe"
+version = "1.0.0"
+
+[capabilities]
+allow_functions = ["fn::*"]

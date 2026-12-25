@@ -49,3 +49,9 @@ rustc-ice-*.txt
 # and can be added to the global gitignore or merged into this file. For a more nuclear
 # option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# Surrealism probe build staging and archives
+extensions/probe/mod.wat
+extensions/probe/mod_stripped.wasm
+extensions/probe/pkg/
+extensions/probe/dist/
