@@ -183,7 +183,7 @@ def main() -> int:
 
     for route in ("/auth/login", "/auth/refresh", "/auth/logout"):
         status, payload = api("POST", route, {})
-        check(status == 404, f"legacy custom endpoint {route} is absent", payload)
+        check(status == 404, f"custom endpoint {route} is absent", payload)
 
     alice = token_for("alice")
     bob = token_for("bob")
@@ -585,6 +585,251 @@ def main() -> int:
                              "resource:res_globex_salary", "resource:res_nova_shared"}.issubset(set(ids)),
           "platform superadmin resource list spans all tenants", payload)
 
+    # ------------------------------------------------------------------ typed tags
+    section("Typed tag registry, recursive validation, interfaces and selectors")
+
+    def put_tag(token: str, table: str, entity_id: str, key: str, value: object = None,
+                include_value: bool = True) -> tuple[int, object]:
+        body = {"value": value} if include_value else {}
+        return api("PUT", f"/tags/entity/{table}/{entity_id}/{key}", body, token)
+
+    status, payload = api("GET", "/tags/types", token=alice)
+    types = data_of(payload).get("types", [])
+    check(status == 200 and len(types) == 10
+          and {t.get("kind") for t in types} == {"record", "variant", "enum", "flags", "union", "list", "option", "tuple", "map", "alias"},
+          "authenticated user can read all ten immutable named tag types", payload)
+    check(all(t.get("kind") != "result" for t in types), "tag type registry contains no result type", types)
+    status, payload = api("GET", "/tags/definitions?table=resource", token=alice)
+    defs = data_of(payload).get("definitions", [])
+    check(status == 200 and any(d.get("key") == "environment" for d in defs)
+          and all(d.get("key") != "capabilities" for d in defs),
+          "tag definition list filters by target and includes wildcard definitions", payload)
+    status, payload = api("GET", "/tags/entity/resource/res_acme_handbook", token=alice)
+    handbook_tags = data_of(payload).get("tags", [])
+    check(status == 200 and len(handbook_tags) == 11
+          and len(data_of(payload).get("interfaces", [])) == 1,
+          "resource reader sees its typed tags and attached interface", payload)
+    status, payload = api("GET", "/tags/entity/resource/res_globex_runbook", token=carol)
+    check(status == 403, "Acme admin cannot read Globex resource tags", payload)
+    status, payload = api("GET", "/tags/entity/node/u_alice", token=alice)
+    check(status == 200 and {t.get("key") for t in data_of(payload).get("tags", [])} == {"capabilities", "nickname"},
+          "user can read tags on their own NGAC user node", payload)
+
+    # Registry writes are platform-only; unsupported types are rejected before storage.
+    status, payload = api("POST", "/tags/types", {
+        "namespace": "e2e", "name": f"bad_{run}", "version": 1, "kind": "result", "definition": {},
+    }, superadmin)
+    check(status == 400 and error_code(payload) == "unsupported_tag_type", "result type is rejected", payload)
+    status, payload = api("POST", "/tags/types", {
+        "namespace": "e2e", "name": f"bad_{run}", "version": 1, "kind": "record",
+        "definition": {"fields": [{"name": "nested", "type": "result", "required": True}]},
+    }, superadmin)
+    check(status == 400 and error_code(payload) == "invalid_tag_schema", "nested result type reference is rejected", payload)
+    status, payload = api("POST", "/tags/definitions", {
+        "key": f"e2e_int_{run}", "type": "int", "applies_to": ["resource"],
+    }, superadmin)
+    check(status == 400 and error_code(payload) == "unsupported_tag_primitive", "int is not an allowed primitive", payload)
+    status, payload = api("POST", "/tags/definitions", {
+        "key": f"e2e_denied_{run}", "type": "str", "applies_to": ["resource"],
+    }, carol)
+    check(status == 403, "tenant admin cannot register global tag definitions", payload)
+
+    type_name = f"payload_{run}"
+    type_id = f"tag_type:e2e_{type_name}_1"
+    tag_key = f"e2e_tag_{run}"
+    record_body = {
+        "namespace": "e2e", "name": type_name, "version": 1, "kind": "record",
+        "definition": {"fields": [
+            {"name": "environment", "type": "str", "required": True},
+            {"name": "replicas", "type": "float", "required": True},
+            {"name": "owner", "type": "str", "required": False},
+        ]},
+    }
+    status, payload = api("POST", "/tags/types", record_body, superadmin)
+    check(status == 201 and data_of(payload).get("id") == type_id
+          and data_of(payload).get("ref") == f"e2e:{type_name}@1",
+          "platform admin registers an immutable record type", payload)
+    status, payload = api("POST", "/tags/types", record_body, superadmin)
+    check(status == 409 and error_code(payload) == "tag_type_exists", "duplicate immutable type version returns 409", payload)
+    status, payload = api("POST", "/tags/definitions", {
+        "key": tag_key, "type": type_id, "applies_to": ["resource"], "description": "E2E typed record",
+    }, superadmin)
+    check(status == 201 and data_of(payload).get("type_ref") == type_id,
+          "platform admin registers a tag bound to the named type", payload)
+
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", tag_key,
+                              {"environment": "prod", "replicas": 2, "owner": "qa"})
+    check(status == 201 and data_of(payload).get("type_version") == 1
+          and data_of(payload).get("value", {}).get("replicas") == 2,
+          "tenant admin binds a valid record and pins its type version", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", tag_key,
+                              {"environment": "prod", "replicas": 3})
+    check(status == 200 and "owner" not in data_of(payload).get("value", {}),
+          "record update accepts an omitted optional field", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", tag_key,
+                              {"environment": "prod", "replicas": "three"})
+    check(status == 400 and error_code(payload) == "tag_type_mismatch"
+          and payload.get("error", {}).get("details", {}).get("path") == "replicas",
+          "record validator reports the nested float mismatch path", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", tag_key,
+                              {"environment": "prod", "replicas": 2, "unknown": True})
+    check(status == 400 and payload.get("error", {}).get("details", {}).get("code") == "unknown_record_field",
+          "record validator rejects undeclared fields", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", tag_key, {"replicas": 2})
+    check(status == 400 and payload.get("error", {}).get("details", {}).get("code") == "required_field",
+          "record validator rejects a missing required field", payload)
+    status, payload = put_tag(alice, "resource", "res_acme_handbook", tag_key,
+                              {"environment": "prod", "replicas": 2})
+    check(status == 403, "regular member cannot modify resource tags", payload)
+
+    # Primitive values: str / float / bool only. JSON integers are valid floats.
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "weight", 2)
+    check(status == 200 and data_of(payload).get("value_float") == 2.0
+          and data_of(payload).get("value_kind") == "float",
+          "float tag accepts a JSON integer and stores a float projection", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "active_flag", "true")
+    check(status == 400 and payload.get("error", {}).get("details", {}).get("code") == "expected_bool",
+          "bool tag rejects a string", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "active_flag", False)
+    check(status == 200 and data_of(payload).get("value_bool") is False, "bool tag stores false without dropping it", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "environment", None, include_value=False)
+    check(status == 200 and data_of(payload).get("value") == "dev",
+          "omitted primitive value uses the tag-definition default", payload)
+    put_tag(carol, "resource", "res_acme_handbook", "environment", "prod")
+
+    # Enum, adjacent-tagged variant, flags, list, option, tuple, map, union and alias.
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "region", "hangzhou")
+    check(status == 400 and payload.get("error", {}).get("details", {}).get("code") == "invalid_enum_case",
+          "enum rejects an undeclared case", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "release",
+                              {"case": "beta", "value": {"environment": "beta", "replicas": 1}})
+    check(status == 200 and data_of(payload).get("variant_case") == "beta",
+          "variant validates a nested named-record payload", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "release",
+                              {"case": "retired", "value": "unexpected"})
+    check(status == 400 and payload.get("error", {}).get("details", {}).get("code") == "unexpected_variant_payload",
+          "variant rejects a payload for a payload-less case", payload)
+    put_tag(carol, "resource", "res_acme_handbook", "release", {"case": "stable", "value": "2026.12"})
+
+    flags_key = f"e2e_flags_{run}"
+    status, payload = api("POST", "/tags/definitions", {
+        "key": flags_key, "type": "tag_type:core_capabilities_1",
+        "applies_to": ["node"], "merge_strategy": "replace",
+    }, superadmin)
+    check(status == 201, "platform admin registers a replace-strategy flags definition", payload)
+    status, payload = put_tag(carol, "node", "u_alice", flags_key, ["read", "read"])
+    check(status == 400 and payload.get("error", {}).get("details", {}).get("code") == "invalid_flags",
+          "flags replace validation rejects duplicate names before merging", payload)
+    status, payload = put_tag(carol, "node", "u_alice", "capabilities", ["execute"])
+    check(status == 200 and set(data_of(payload).get("value", [])) == {"read", "write", "execute"},
+          "flags union merge preserves existing names and adds execute", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "endpoints", ["https://status.acme.example"])
+    check(status == 200 and len(data_of(payload).get("value", [])) == 2,
+          "list append merge adds a new endpoint", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "endpoints", ["https://bad.example", 4])
+    check(status == 400 and payload.get("error", {}).get("details", {}).get("code") == "expected_str",
+          "list validates every item", payload)
+    status, payload = put_tag(carol, "node", "u_alice", "nickname", None)
+    check(status == 200 and data_of(payload).get("value") is None
+          and data_of(payload).get("value_kind") == "none",
+          "option<str> distinguishes explicit null from an omitted value", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "health_endpoint", ["/ready"])
+    check(status == 400 and payload.get("error", {}).get("details", {}).get("code") == "invalid_tuple",
+          "tuple rejects the wrong arity", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "health_endpoint", ["/ready", 201])
+    check(status == 200 and data_of(payload).get("value") == ["/ready", 201],
+          "tuple accepts str/float items in declared positions", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "thresholds", {"latency_ms": "fast"})
+    check(status == 400 and payload.get("error", {}).get("details", {}).get("path") == "latency_ms",
+          "map validator reports the failing string key", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "thresholds", {"latency_ms": 250})
+    check(status == 200 and data_of(payload).get("value", {}).get("latency_ms") == 250,
+          "map accepts numeric values for arbitrary string keys", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "external_id", True)
+    check(status == 400 and payload.get("error", {}).get("details", {}).get("code") == "no_union_match",
+          "untagged union rejects a value matching no case", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "external_id", 42)
+    check(status == 200 and data_of(payload).get("value") == 42,
+          "untagged union accepts its float case for a JSON number", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", "resource_alias", 42)
+    check(status == 400 and payload.get("error", {}).get("details", {}).get("code") == "expected_str",
+          "alias delegates validation to str", payload)
+
+    # Permission-filtered selectors (before later interface tests add more env values).
+    status, payload = api("POST", "/tags/query", {"key": "environment", "value": "prod", "table": "resource"}, carol)
+    carol_env = {m.get("entity") for m in data_of(payload).get("matches", [])}
+    check(status == 200 and carol_env == {"resource:res_acme_handbook", "resource:res_nova_shared"},
+          "tenant selector returns only resources readable by that tenant admin", payload)
+    status, payload = api("POST", "/tags/query", {"key": "environment", "value": "prod", "table": "resource"}, superadmin)
+    super_env = {m.get("entity") for m in data_of(payload).get("matches", [])}
+    check(status == 200 and "resource:res_globex_runbook" in super_env and len(super_env) == 3,
+          "platform selector spans tenants", payload)
+    status, payload = api("POST", "/tags/query", {"key": "environment", "value": "prod", "table": "resource"}, alice)
+    alice_env = {m.get("entity") for m in data_of(payload).get("matches", [])}
+    check(status == 200 and alice_env == carol_env,
+          "regular member selector applies NGAC resource readability", payload)
+    status, payload = api("POST", "/tags/query", {"key": "capabilities", "op": "contains", "value": "execute", "table": "node"}, alice)
+    check(status == 200 and {m.get("entity") for m in data_of(payload).get("matches", [])} == {"node:u_alice"},
+          "contains selector works with stable flag names", payload)
+    status, payload = api("POST", "/tags/query", {"key": "release", "case": "stable", "op": "exists"}, alice)
+    check(status == 200 and data_of(payload).get("count") == 1,
+          "variant case selector uses the projected variant_case field", payload)
+    status, payload = api("POST", "/tags/query", {"key": "weight", "op": "gte", "value": 2}, alice)
+    check(status == 200 and data_of(payload).get("count") == 1, "numeric selector supports gte", payload)
+    status, payload = api("POST", "/tags/query", {"key": "weight", "op": "unknown", "value": 2}, alice)
+    check(status == 400 and error_code(payload) == "invalid_tag_operator", "selector rejects unknown operators", payload)
+
+    # Interface preflight, default materialization, duplicate/detach semantics.
+    status, payload = api("POST", "/tags/entity/resource/res_acme_restricted/interface",
+                          {"interface": "tag_interface:core_managed_resource_1"}, carol)
+    check(status == 422 and error_code(payload) == "interface_incomplete"
+          and payload.get("error", {}).get("details", {}).get("missing") == ["region"],
+          "interface attach reports required tags missing after defaults", payload)
+    status, payload = api("GET", "/tags/entity/resource/res_acme_restricted", token=carol)
+    check(status == 200 and data_of(payload).get("tags") == [],
+          "failed interface preflight does not partially materialize defaults", payload)
+    put_tag(carol, "resource", "res_acme_restricted", "region", "beijing")
+    status, payload = api("POST", "/tags/entity/resource/res_acme_restricted/interface",
+                          {"interface": "tag_interface:core_managed_resource_1"}, carol)
+    attached_tags = {t.get("key"): t.get("value") for t in data_of(payload).get("tags", [])}
+    check(status == 201 and attached_tags.get("environment") == "prod" and attached_tags.get("region") == "beijing",
+          "interface attach fills defaults while preserving explicit tags", payload)
+    status, payload = api("POST", "/tags/entity/resource/res_acme_restricted/interface",
+                          {"interface": "tag_interface:core_managed_resource_1"}, carol)
+    check(status == 409 and error_code(payload) == "entity_interface_exists", "duplicate interface attachment returns 409", payload)
+    status, payload = api("DELETE", "/tags/entity/resource/res_acme_restricted/interface/core_managed_resource_1", token=carol)
+    check(status == 200 and data_of(payload).get("deleted") is True, "interface detach succeeds", payload)
+    status, payload = api("GET", "/tags/entity/resource/res_acme_restricted", token=carol)
+    check(status == 200 and data_of(payload).get("interfaces") == [] and len(data_of(payload).get("tags", [])) == 2,
+          "detach preserves the entity's tag values", payload)
+
+    # Exercise interface registration through the API as well as seed interfaces.
+    interface_id = f"e2e_interface_{run}_1"
+    status, payload = api("POST", "/tags/interfaces", {
+        "namespace": "e2e", "name": f"interface_{run}", "version": 1, "applies_to": ["resource"],
+        "requires": [
+            {"key": tag_key, "required": True,
+             "default_value": {"environment": "interface", "replicas": 1}},
+            {"key": "environment", "required": True, "default_value": "staging"},
+        ],
+    }, superadmin)
+    check(status == 201 and data_of(payload).get("id") == f"tag_interface:{interface_id}",
+          "platform admin registers an interface with typed defaults", payload)
+    status, payload = api("POST", "/tags/entity/resource/res_acme_salary/interface",
+                          {"interface": interface_id}, carol)
+    salary_tags = {t.get("key"): t.get("value") for t in data_of(payload).get("tags", [])}
+    check(status == 201 and salary_tags.get("environment") == "staging"
+          and salary_tags.get(tag_key, {}).get("environment") == "interface",
+          "runtime interface materializes both record and primitive defaults", payload)
+    if status == 201:
+        api("DELETE", f"/tags/entity/resource/res_acme_salary/interface/{interface_id}", token=carol)
+        api("DELETE", f"/tags/entity/resource/res_acme_salary/{tag_key}", token=carol)
+
+    status, payload = api("DELETE", f"/tags/entity/resource/res_acme_handbook/{tag_key}", token=carol)
+    check(status == 200 and data_of(payload).get("deleted") is True, "tenant admin deletes an entity tag value", payload)
+    status, payload = api("DELETE", f"/tags/entity/resource/res_acme_handbook/{tag_key}", token=carol)
+    check(status == 404 and error_code(payload) == "entity_tag_not_found", "deleting a missing entity tag returns 404", payload)
+
     # ------------------------------------------------------------------ admin provisioning
     section("Administration, tenant/group provisioning and admin boundaries")
 
@@ -686,9 +931,6 @@ def main() -> int:
     check(status == 201 and data_of(payload).get("tenant") == "tenant:globex", "superadmin can create nodes in any tenant", payload)
     if status == 201:
         check(api("DELETE", f"/ngac/nodes/ua_super_{run}", token=superadmin)[0] == 200, "superadmin can delete cross-tenant node")
-
-    status, payload = api("POST", "/admin/sessions/purge", {}, superadmin)
-    check(status == 404, "legacy custom session purge endpoint is absent", payload)
 
     # ------------------------------------------------------------------ summary
     print(f"\n==== RESULT: {PASSED} passed, {FAILED} failed ====")

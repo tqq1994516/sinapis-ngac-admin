@@ -177,7 +177,7 @@ DEFINE API OVERWRITE '/ngac/prohibit/:id'
     };
 
 -- ---------------------------------------------------------------------------
--- Versioned record history (19 API routes in total)
+-- Versioned record history (27 API routes in total after tag routes)
 -- ---------------------------------------------------------------------------
 DEFINE API OVERWRITE '/history/:table/:id'
   FOR any
@@ -228,6 +228,113 @@ DEFINE API OVERWRITE '/resources/:id'
     PERMISSIONS FULL
     THEN {
       fn::api::resource_delete($request)
+    };
+
+-- ---------------------------------------------------------------------------
+-- Typed tag registry, entity values, interfaces and selector queries
+-- ---------------------------------------------------------------------------
+DEFINE API OVERWRITE '/tags/types'
+  FOR any
+  PERMISSIONS FULL
+  FOR get
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::tag_type_list($request)
+    }
+  FOR post
+    MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::tag_type_create($request)
+    };
+
+DEFINE API OVERWRITE '/tags/definitions'
+  FOR any
+  PERMISSIONS FULL
+  FOR get
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::tag_def_list($request)
+    }
+  FOR post
+    MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::tag_def_create($request)
+    };
+
+DEFINE API OVERWRITE '/tags/interfaces'
+  FOR any
+  PERMISSIONS FULL
+  FOR get
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::tag_interface_list($request)
+    }
+  FOR post
+    MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::tag_interface_create($request)
+    };
+
+DEFINE API OVERWRITE '/tags/entity/:table/:id'
+  FOR any
+  PERMISSIONS FULL
+  FOR get
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::tag_entity_get($request)
+    };
+
+DEFINE API OVERWRITE '/tags/entity/:table/:id/:key'
+  FOR any
+  PERMISSIONS FULL
+  FOR put
+    MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::tag_entity_put($request)
+    }
+  FOR delete
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::tag_entity_delete($request)
+    };
+
+DEFINE API OVERWRITE '/tags/entity/:table/:id/interface'
+  FOR any
+  PERMISSIONS FULL
+  FOR post
+    MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::tag_interface_attach($request)
+    };
+
+DEFINE API OVERWRITE '/tags/entity/:table/:id/interface/:interface'
+  FOR any
+  PERMISSIONS FULL
+  FOR delete
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::tag_interface_detach($request)
+    };
+
+DEFINE API OVERWRITE '/tags/query'
+  FOR any
+  PERMISSIONS FULL
+  FOR post
+    MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::tag_query($request)
     };
 
 -- ---------------------------------------------------------------------------

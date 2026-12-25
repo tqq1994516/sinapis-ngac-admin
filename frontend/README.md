@@ -5,7 +5,7 @@
 ## 边界
 
 - **仅以下认证操作使用 SurrealDB JavaScript SDK**：`signup`、`signin`、恢复/续期 token，以及封装的 `logout`。
-- **所有业务操作只调用 `DEFINE API`**：`/auth/me`、资源 CRUD、`/ngac/check`、`/ngac/explain`、`/ngac/graph`。
+- **所有业务操作只调用 `DEFINE API`**：`/auth/me`、资源 CRUD、`/ngac/check`、`/ngac/explain`、`/ngac/graph` 和 `/tags/*`。当前示例页面聚焦 NGAC 与资源；标签接口已通过后端 E2E 验证，可复用 `src/lib/custom-api.ts` 接入页面。
 - 前端不执行 SQL，不直接读写 `app_user`、`resource`、`node` 或策略边表，也不需要独立业务后端。
 - 页面业务层只看到一个 `logout()`；其内部组合 `revoke()` 和 `invalidate()`。
 
@@ -52,7 +52,7 @@ await db.invalidate();  // 当前 SDK 连接立即退出认证状态
 3. token 对放在 `sessionStorage`，只用于当前标签页会话恢复。恢复时显式调用 `authenticate({access, refresh})`，避免依赖已经过期的 access。
 4. 当前服务可能禁止 guest RPC 的 `USE`，所以 `connect()` 不预选 NS/DB；NS/DB 只放在 record `signup/signin` 参数中。
 5. `src/lib/custom-api.ts` 只发 HTTP `Authorization: Bearer <原生JWT>`；SurrealDB 在 Custom API 前验证 JWT，`fn::mw::auth` 再从 `$auth` 获取 `app_user` record ID 并建立 NGAC 上下文。
-6. 项目没有 `auth_session`、opaque token 或自定义 `/auth/login`、`/auth/refresh`、`/auth/logout`；`X-Access-Token` 与 `Authorization: Token` 均不是认证回退路径。
+6. 项目不提供自定义 `/auth/login`、`/auth/refresh`、`/auth/logout`；`X-Access-Token` 与 `Authorization: Token` 均不是认证回退路径。
 
 ## 登出的准确语义
 
@@ -85,7 +85,7 @@ npm run test:sdk   # 真实 WebSocket SDK + HTTP Custom API 全链路
 
 ## GitHub Pages 部署
 
-仓库根目录的 `.github/workflows/pages.yml` 会在推送到 `main` 分支的相关变更后自动运行，也可在 Actions 中手动执行。工作流会在 Runner 临时目录启动 **versioned SurrealKV**、导入框架和样例数据、运行真实 JS SDK/Custom API smoke，随后停止数据库并发布静态前端。因此，只要求 Action 阶段验证前端可用时，**不需要部署持久数据库，也不需要配置任何仓库变量**。
+仓库根目录的 `.github/workflows/pages.yml` 会在推送到 `main` 分支的相关变更后自动运行，也可在 Actions 中手动执行。工作流会在 Runner 临时目录启动 **versioned SurrealKV + `retention=90d`**、导入框架和样例数据、运行真实 JS SDK/Custom API smoke，随后停止数据库并发布静态前端。因此，只要求 Action 阶段验证前端可用时，**不需要部署持久数据库，也不需要配置任何仓库变量**。
 
 1. 将项目推送到 GitHub，默认发布分支为 `main`；使用其他分支时需修改 workflow 的 `branches`。
 2. 打开仓库 **Settings → Pages**，在 **Build and deployment → Source** 选择 **GitHub Actions**。

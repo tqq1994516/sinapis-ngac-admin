@@ -91,6 +91,10 @@ def main() -> int:
         prohibits = sql("SELECT * FROM prohibit;")[0]
         governs = sql("SELECT * FROM govern;")[0]
         change_events = sql("SELECT * FROM change_event;")[0]
+        tag_types = sql("SELECT * FROM tag_type ORDER BY id;")[0]
+        tag_definitions = sql("SELECT * FROM tag_def ORDER BY key;")[0]
+        entity_tags = sql("SELECT * FROM entity_tag ORDER BY key;")[0]
+        entity_interfaces = sql("SELECT * FROM entity_interface;")[0]
         active_finite_assoc = sql("SELECT VALUE id FROM assoc WHERE until != NONE AND until > time::now();")[0]
         expired_assoc = sql("SELECT VALUE id FROM assoc WHERE until != NONE AND until <= time::now();")[0]
         finite_assign = sql("SELECT VALUE id FROM assign WHERE until != NONE AND until > time::now();")[0]
@@ -113,6 +117,8 @@ def main() -> int:
     print(f"  groups={len(groups)} tenants={len(tenants)} app_users={len(users)} nodes={len(nodes)}")
     print(f"  resources={len(resources)} assign={len(assigns)} assoc={len(assocs)} prohibit={len(prohibits)}")
     print(f"  govern={len(governs)} change_events={len(change_events)}")
+    print(f"  tag_types={len(tag_types)} tag_definitions={len(tag_definitions)} "
+          f"entity_tags={len(entity_tags)} entity_interfaces={len(entity_interfaces)}")
 
     node_ids = {n["id"] for n in nodes}
     node_by_id = {n["id"]: n for n in nodes}
@@ -120,8 +126,6 @@ def main() -> int:
     usernames = {u["username"] for u in users}
 
     # --- native authentication boundary --------------------------------------
-    check("auth_session" not in db_info.get("tables", {}),
-          "legacy auth_session table is absent")
     access_definitions = db_info.get("accesses", {})
     app_user_access = access_definitions.get("app_user", "")
     check("WITH REFRESH" in app_user_access,
@@ -141,6 +145,41 @@ def main() -> int:
     check(precreate_snapshot == [], "VERSION before resource creation returns no record", precreate_snapshot)
     check(len(current_snapshot) == 1 and current_snapshot[0].get("id") == "resource:res_acme_handbook",
           "VERSION at now reads the current resource on versioned SurrealKV", current_snapshot)
+
+    # --- typed tag registry and sample values ----------------------------------
+    expected_tag_kinds = {"record", "variant", "enum", "flags", "union", "list", "option", "tuple", "map", "alias"}
+    check(len(tag_types) == 10 and {t.get("kind") for t in tag_types} == expected_tag_kinds
+          and all(t.get("version") == 1 and t.get("kind") != "result" for t in tag_types),
+          "ten immutable versioned tag types cover composites but exclude result", tag_types)
+    primitive_refs = {str(d.get("type_ref")) for d in tag_definitions
+                      if not str(d.get("type_ref", "")).startswith("tag_type:")}
+    check(len(tag_definitions) == 13 and primitive_refs == {"str", "float", "bool"},
+          "tag definitions use named types or only str/float/bool primitives", primitive_refs)
+    check(len(db_info.get("apis", {})) == 27,
+          "all 27 Custom API routes including typed tags are registered", sorted(db_info.get("apis", {})))
+    check(len(entity_tags) == 17 and len(entity_interfaces) == 1,
+          "typed tag seed contains 17 validated values and one attached interface")
+    handbook_tags = [t for t in entity_tags if t.get("in") == "resource:res_acme_handbook"]
+    check(len(handbook_tags) == 11
+          and all(t.get("type_version") == 1 for t in handbook_tags
+                  if str(t.get("type_ref", "")).startswith("tag_type:"))
+          and all(t.get("type_version") is None for t in handbook_tags
+                  if t.get("type_ref") in {"str", "float", "bool"}),
+          "entity tags pin named type versions and leave primitive versions empty", handbook_tags)
+    deployment = next((t for t in handbook_tags if t.get("key") == "deployment"), {})
+    check(deployment.get("value", {}).get("environment") == "prod"
+          and deployment.get("value", {}).get("replicas") == 3.0
+          and deployment.get("value", {}).get("owner") == "data-platform",
+          "deployment record preserves required and optional typed fields", deployment)
+    weight = next((t for t in handbook_tags if t.get("key") == "weight"), {})
+    active_flag = next((t for t in handbook_tags if t.get("key") == "active_flag"), {})
+    check(weight.get("type_ref") == "float" and weight.get("value_float") == 1.0
+          and active_flag.get("type_ref") == "bool" and active_flag.get("value_bool") is True,
+          "primitive float and bool projections retain their scalar types", {"weight": weight, "active": active_flag})
+    capabilities_type = next((t for t in tag_types if t.get("id") == "tag_type:core_capabilities_1"), {})
+    check(capabilities_type.get("definition", {}).get("flags") == [
+        {"name": "read", "bit": 1}, {"name": "write", "bit": 2}, {"name": "execute", "bit": 4},
+    ], "flags schema preserves stable names and bit assignments without an int primitive", capabilities_type)
 
     # --- sample organization ---------------------------------------------------
     check({"group:nova"} <= {g["id"] for g in groups}, "group:nova exists")

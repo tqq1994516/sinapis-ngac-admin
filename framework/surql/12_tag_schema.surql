@@ -1,0 +1,77 @@
+-- framework/surql/12_tag_schema.surql
+-- Typed metadata / tag registry. Primitive values are deliberately limited to
+-- str / float / bool. Named immutable type definitions provide record, variant,
+-- enum, flags, union, list, option, tuple, map and alias semantics. There is no
+-- result type and no runtime resource/stream/future/function type.
+
+DEFINE TABLE IF NOT EXISTS tag_type SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS namespace ON tag_type TYPE string;
+DEFINE FIELD IF NOT EXISTS name ON tag_type TYPE string;
+DEFINE FIELD IF NOT EXISTS version ON tag_type TYPE int ASSERT $value >= 1;
+DEFINE FIELD IF NOT EXISTS ref ON tag_type TYPE string;
+DEFINE FIELD IF NOT EXISTS kind ON tag_type TYPE string
+  ASSERT $value IN ["record", "variant", "enum", "flags", "union", "list", "option", "tuple", "map", "alias"];
+DEFINE FIELD IF NOT EXISTS definition ON tag_type TYPE object FLEXIBLE;
+DEFINE FIELD IF NOT EXISTS created_at ON tag_type TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS created_by ON tag_type TYPE option<record<app_user>> DEFAULT NONE;
+DEFINE INDEX IF NOT EXISTS tag_type_ref_unique ON tag_type FIELDS ref UNIQUE;
+DEFINE INDEX IF NOT EXISTS tag_type_version_unique ON tag_type FIELDS namespace, name, version UNIQUE;
+
+DEFINE TABLE IF NOT EXISTS tag_def SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS key ON tag_def TYPE string;
+DEFINE FIELD IF NOT EXISTS description ON tag_def TYPE string DEFAULT "";
+-- A primitive name (str/float/bool) or a record<tag_type>. Kept as `any` because
+-- SurrealDB field types cannot express that record-or-literal union succinctly.
+DEFINE FIELD IF NOT EXISTS type_ref ON tag_def TYPE any;
+DEFINE FIELD IF NOT EXISTS applies_to ON tag_def TYPE array<string>
+  ASSERT array::len($value) > 0 AND array::all($value, |$v| $v IN ["*", "resource", "node", "app_user", "tenant", "group"]);
+DEFINE FIELD IF NOT EXISTS required ON tag_def TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS default_value ON tag_def TYPE any DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS has_default ON tag_def TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS merge_strategy ON tag_def TYPE string DEFAULT "replace"
+  ASSERT $value IN ["replace", "union", "append"];
+DEFINE FIELD IF NOT EXISTS active ON tag_def TYPE bool DEFAULT true;
+DEFINE FIELD IF NOT EXISTS created_at ON tag_def TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS created_by ON tag_def TYPE option<record<app_user>> DEFAULT NONE;
+DEFINE INDEX IF NOT EXISTS tag_def_key_unique ON tag_def FIELDS key UNIQUE;
+
+DEFINE TABLE IF NOT EXISTS tag_interface SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS namespace ON tag_interface TYPE string;
+DEFINE FIELD IF NOT EXISTS name ON tag_interface TYPE string;
+DEFINE FIELD IF NOT EXISTS version ON tag_interface TYPE int ASSERT $value >= 1;
+DEFINE FIELD IF NOT EXISTS ref ON tag_interface TYPE string;
+DEFINE FIELD IF NOT EXISTS applies_to ON tag_interface TYPE array<string>
+  ASSERT array::len($value) > 0 AND array::all($value, |$v| $v IN ["resource", "node", "app_user", "tenant", "group"]);
+DEFINE FIELD IF NOT EXISTS requires ON tag_interface TYPE array<any>;
+DEFINE FIELD IF NOT EXISTS created_at ON tag_interface TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS created_by ON tag_interface TYPE option<record<app_user>> DEFAULT NONE;
+DEFINE INDEX IF NOT EXISTS tag_interface_ref_unique ON tag_interface FIELDS ref UNIQUE;
+DEFINE INDEX IF NOT EXISTS tag_interface_version_unique ON tag_interface FIELDS namespace, name, version UNIQUE;
+
+-- Generic entity -> tag definition edge. OUT is constrained to the registry;
+-- IN is resolved and authorized by fn::tag::entity / fn::tag::can_* helpers.
+DEFINE TABLE IF NOT EXISTS entity_tag TYPE RELATION OUT tag_def ENFORCED SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS key ON entity_tag TYPE string;
+DEFINE FIELD IF NOT EXISTS type_ref ON entity_tag TYPE any;
+DEFINE FIELD IF NOT EXISTS type_version ON entity_tag TYPE option<int> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS value ON entity_tag TYPE any DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS value_kind ON entity_tag TYPE string;
+DEFINE FIELD IF NOT EXISTS value_str ON entity_tag TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS value_float ON entity_tag TYPE option<float> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS value_bool ON entity_tag TYPE option<bool> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS variant_case ON entity_tag TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS created_at ON entity_tag TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON entity_tag TYPE option<datetime> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS created_by ON entity_tag TYPE option<record<app_user>> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS updated_by ON entity_tag TYPE option<record<app_user>> DEFAULT NONE;
+DEFINE INDEX IF NOT EXISTS entity_tag_unique ON entity_tag FIELDS in, out UNIQUE;
+DEFINE INDEX IF NOT EXISTS entity_tag_key ON entity_tag FIELDS key;
+DEFINE INDEX IF NOT EXISTS entity_tag_value_str ON entity_tag FIELDS key, value_str;
+DEFINE INDEX IF NOT EXISTS entity_tag_value_float ON entity_tag FIELDS key, value_float;
+DEFINE INDEX IF NOT EXISTS entity_tag_value_bool ON entity_tag FIELDS key, value_bool;
+DEFINE INDEX IF NOT EXISTS entity_tag_variant_case ON entity_tag FIELDS key, variant_case;
+
+DEFINE TABLE IF NOT EXISTS entity_interface TYPE RELATION OUT tag_interface ENFORCED SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS created_at ON entity_interface TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS created_by ON entity_interface TYPE option<record<app_user>> DEFAULT NONE;
+DEFINE INDEX IF NOT EXISTS entity_interface_unique ON entity_interface FIELDS in, out UNIQUE;

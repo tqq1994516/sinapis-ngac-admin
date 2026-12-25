@@ -1,12 +1,13 @@
 # 第一部分：主体框架建模与说明
 
-本文档描述基于 **SurrealDB 4.0.0 + versioned SurrealKV** 的后台权限管理脚手架，包括整体架构、NGAC 决策、原生认证、同步事件、图缓存、`VERSION` 历史与 Custom API。样例场景与实际操作见 [example.md](example.md)。
+本文档描述基于 **SurrealDB 4.0.0 + versioned SurrealKV（90 天 retention）** 的后台权限管理脚手架，包括整体架构、NGAC 决策、原生认证、类型化标签、同步事件、图缓存、`VERSION` 历史与 Custom API。样例场景与实际操作见 [example.md](example.md)。
 
 ## 1. 目标与边界
 
 - 所有业务接口都通过 `DEFINE API` 暴露，配合自定义 middleware（`fn::mw::auth`）和 service function（`fn::api::*`）实现。
-- 认证只使用原生 **RECORD access + WITH REFRESH**（JS SDK 前端）。Custom API 接受原生 Bearer JWT，并通过 `$auth` 建立 NGAC 上下文；不存在应用会话表或 opaque token 回退。
+- 认证只使用原生 **RECORD access + WITH REFRESH**（JS SDK 前端）。Custom API 接受原生 Bearer JWT，并通过 `$auth` 建立 NGAC 上下文，不提供自定义登录、刷新或登出业务接口。
 - 授权使用 **NGAC（Next Generation Access Control）** 图模型：`node` + `assign` / `assoc` / `prohibit` 三类带属性策略边，另以无属性轻量 `govern` 表达资源 object 到 OA 的固定治理关系。
+- 提供数据驱动的类型化标签：不可变命名类型、全局标签定义、接口默认值、递归运行时校验和权限过滤 selector；不支持 `result`，基础标量仅开放 `str / float / bool`。
 - 支持永久（`until = NONE`）与有限期（`until = 未来时间`）的授权和禁止。
 - 提供决策解释（`/ngac/explain`）、完整 NGAC 图查询（`/ngac/graph`）和版本历史（`/history/:table/:id`）。
 - 使用同步 `EVENT` 自动完成资源与图模型联动，并将资源、节点和策略边变更写入 `change_event` 时间线索引。
@@ -30,23 +31,25 @@ DEFINE API route (framework/surql/50_api_routes.surql)
         │    api::req::body('json') / api::res::body('json')
         │    fn::mw::auth()  -> 只信任 $auth，构造受信任 ctx
         ▼
-Service function fn::api::* (40/41/42/43/44)
-        │  调用 helpers (30) 与 NGAC 决策引擎 (20)
+Service function fn::api::* (40/41/42/43/44/45)
+        │  调用 helpers (30)、NGAC 决策引擎 (20) 与标签校验器 (25)
         ▼
-Tables (10): group / tenant / node / resource / app_user
-             assign / assoc / prohibit（带属性的经典 RELATION）
-             govern（LIGHTWEIGHT）/ change_event（时间线索引）
+Tables: group / tenant / node / resource / app_user
+        assign / assoc / prohibit（带属性的经典 RELATION）
+        govern（LIGHTWEIGHT）/ change_event（时间线索引）
+        tag_type / tag_def / tag_interface / entity_tag / entity_interface
 Synchronous EVENTs (15): 资源 <-> object/govern 联动 + 变更时间线
         │
         ▼
-Versioned SurrealKV: SELECT ... VERSION 读取历史快照
+Versioned SurrealKV: SELECT ... VERSION + retention=90d
 ```
 
 - **路由层**（`50_api_routes.surql`）：只声明公开 `/health` 和受保护业务路由；受保护路由统一使用 `api::req::body('json'), api::res::body('json'), fn::mw::auth()` 中间件链。原生 `/signup`、`/signin` 和 SDK RPC 不属于 Custom API。
 - **认证中间件**（`fn::mw::auth`）：只读取 HTTP 层验证后的 `$auth`，要求它指向 `app_user`；随后校验用户 active、NGAC node 与租户状态，计算 `platform_admin` 并注入 `$request.context.ctx`。
 - **服务层**（`fn::api::*`）：参数校验、认证/管理权限检查、NGAC 决策检查、数据读写、统一响应封装。
 - **NGAC 引擎**（`20_ngac_core.surql`）：带 visited 集合和深度上限的 BFS 闭包、PReview 风格决策、解释审计。
-- **数据层**（`10_schema.surql`）：应用元数据、统一策略图、业务资源和用户；不包含 `auth_session`。
+- **数据层**（`10_schema.surql`）：应用元数据、统一策略图、业务资源和用户。
+- **标签层**（`12_tag_schema.surql` + `25_tag_core.surql`）：不可变命名类型、标签定义/接口、实体标签关系、递归值校验、默认值/合并策略与 selector 权限过滤。
 - **事件层**（`15_events.surql`）：8 个默认同步事件在同一事务内维护 object/govern、资源投影、删除清理和 `change_event`；成功响应不依赖后续异步任务。
 - **历史服务**（`44_api_services_history.surql`）：以 `change_event` 定位版本边界，通过 `SELECT ... VERSION` 读取真实记录快照。
 
@@ -55,26 +58,29 @@ Versioned SurrealKV: SELECT ... VERSION 读取历史快照
 ```text
 framework/surql/
   00_bootstrap.surql          # 创建 namespace `ngac` 与 database `main`
-  05_remove_legacy_auth.surql # 幂等清理旧自定义认证路由、函数和 auth_session
   10_schema.surql             # 表、字段、索引、LIGHTWEIGHT 与 INLINE 缓存
   11_graph_migration.surql    # 旧资源治理边迁移、REFERENCE 缓存重建
+  12_tag_schema.surql         # 类型、标签定义、接口和实体标签关系
   15_events.surql             # 同步资源事件与 change_event 捕获
   20_ngac_core.surql          # 闭包、PC 计算、check、explain
+  25_tag_core.surql           # 标签 Schema/值校验、写入、权限与 selector
   30_auth_authz.surql         # RECORD access、$auth middleware、管理权限与解析 helper
   40_api_services_auth.surql  # /auth/me 原生身份与上下文查询
   41_api_services_ngac.surql  # check / explain / graph + node / edge CRUD
   42_api_services_resources.surql # 业务资源 CRUD
   43_api_services_admin.surql # group / tenant / user 开通
   44_api_services_history.surql # change_event + VERSION 历史服务
-  50_api_routes.surql         # DEFINE API 路由
+  45_api_services_tags.surql  # 标签注册、实体值、接口和 selector 服务
+  50_api_routes.surql         # 27 条 DEFINE API 路由
 
 example/seed/
   10_org_and_nodes.surql      # Nova 集团、Acme/Globex 租户、节点与 ASSIGN
   20_policy_edges.surql       # ASSOC / PROHIBIT（永久、有限期、已过期证据、跨租户）
   30_users_resources.surql    # 7 个演示账号、6 个样例资源及对应 object 节点
+  40_typed_tags.surql         # 10 个命名类型、13 个标签定义与 17 条标签值
 ```
 
-导入顺序严格为：`00` → `05` → `10` → `11` → `15` → `20` → `30` → `40` → `41` → `42` → `43` → `44` → `50` → `example/seed/10` → `20` → `30`。本地/CI 均可直接运行 `python scripts/import_surql.py`（加 `--reset` 会先删除 `ngac` namespace 再导入）。`05` 是单向认证清理；`11` 是幂等图迁移；`15` 必须先于业务服务和 seed 导入，使后续资源写入自动经过同一事件路径。
+导入顺序严格为：`00` → `10` → `11` → `12` → `15` → `20` → `25` → `30` → `40` → `41` → `42` → `43` → `44` → `45` → `50` → `example/seed/10` → `20` → `30` → `40`。本地/CI 均可直接运行 `python scripts/import_surql.py`（加 `--reset` 会先删除 `ngac` namespace 再导入）。`11` 是幂等图迁移；`15` 必须先于业务服务和 seed 导入；`12/25/45` 必须先于标签样例，使 `40_typed_tags.surql` 通过正式 `fn::tag::write` 校验路径写值。
 
 ## 4. 数据模型
 
@@ -139,9 +145,9 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 - 字段：`username`（唯一索引）、`name`、`password_hash`（Argon2id，`crypto::argon2::generate` 生成，`crypto::argon2::compare` 校验）、`active`、`tenant`、`group`、`node`（对应 NGAC `user` 节点）。
 - 用户可属于多个 UA，成员关系通过 `user -> assign -> ua` 表达（支持有限期 `until`）。
 
-### 4.5 原生 grant（无应用会话表）
+### 4.5 原生 grant
 
-原生 access/refresh grant 由 SurrealDB 管理，不映射成 `auth_session` 业务表。JS SDK 使用 `WITH REFRESH` 获取和轮换 token 对；管理端的 grant 清理/撤销使用 `ACCESS ... PURGE` / `ACCESS ... REVOKE` 运维语句，不能通过 SurQL function 或 Custom API 间接暴露。
+原生 access/refresh grant 由 SurrealDB 管理，不映射成业务表。JS SDK 使用 `WITH REFRESH` 获取和轮换 token 对；管理端的 grant 清理/撤销使用 `ACCESS ... PURGE` / `ACCESS ... REVOKE` 运维语句，不能通过 SurQL function 或 Custom API 间接暴露。
 
 ### 4.6 策略关系表
 
@@ -161,6 +167,28 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 - `until > now`：在到期前有效。
 - `until <= now`：对决策**无效**（过期授权/禁止都不再生效），但记录仍保留用于 `explain` 审计证据。
 - API 的 `until` 支持：省略/`null` 表示永久；ISO-8601 字符串（如 `2030-01-01T00:00:00Z`）；相对时长（`+7d`、`+12h`、`+30m`、`+2w`）。过去时间或非法格式返回 400 `invalid_until`。
+
+### 4.7 类型化标签
+
+标签不是无约束的 `attrs` 扩展，而是数据库内的数据驱动类型系统：
+
+| 表 | 作用 |
+| --- | --- |
+| `tag_type` | 不可变命名类型，`namespace + name + version` 唯一；标签值保存 `type_ref` 和 `type_version` |
+| `tag_def` | 全局标签定义，声明类型、目标表、默认值与 `replace / union / append` 合并策略 |
+| `tag_interface` | 一组必需/可选标签及接口级默认值，可整体附加到实体 |
+| `entity_tag` | 实体到 `tag_def` 的关系，保存校验后的值、查询投影和创建/修改人 |
+| `entity_interface` | 实体到接口的关系；分离接口不会删除已经写入的标签值 |
+
+**类型边界：**基础标量只接受 `str / float / bool`，不支持 `result`，也不开放 `int / decimal / bytes` 等其他标量。复合类型支持 `record / variant / enum / flags / union / list / option / tuple / map / alias`。命名类型只能引用已经注册的类型，注册 API 不提供类型更新，因此没有前向引用和递归类型；运行时校验深度上限为 16。
+
+- `record` 校验必填、可选和未知字段；`variant` 使用 `{case, value?}`；`union` 必须恰好匹配一个分支。
+- `option` 通过请求是否包含 `value` 区分显式 `null/NONE` 与未传值；`map` 使用字符串键。
+- `float` 接受 JSON 数字（包括整数形式），根级浮点投影保存为 `value_float`。
+- `flags` 的 Schema 保留稳定名称和 bit 分配，值使用唯一稳定名称数组，不因此开放整数基础类型。
+- 接口附加先预检所有必需项，再填默认值，避免部分写入；实体标签写入按平台/租户/集团作用域管理。
+- selector 支持 `eq / exists / contains / gt / gte / lt / lte`，候选结果逐条经过实体读权限检查；资源还会调用 `fn::resource::can_read`，不是仅按 tenant 过滤。
+- 标签表当前没有接入 `change_event` 或 `/history` 白名单；命名类型不可变，标签值历史不等同于 NGAC 版本历史。
 
 ## 5. NGAC 决策语义
 
@@ -305,7 +333,7 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 
 ## 8. Custom API 路由与服务
 
-### 8.1 路由清单（19 条 `DEFINE API`）
+### 8.1 路由清单（27 条 `DEFINE API`）
 
 前缀：`/api/ngac/main`。
 
@@ -340,6 +368,15 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 | `PATCH /resources/:id` | 改资源；需 `write` 或 `manage` |
 | `DELETE /resources/:id` | 删资源并由同步事件清理 object 节点/相关边；需 `delete` 或 `manage` |
 | `GET /history/:table/:id[?at=RFC3339]` | 资源、节点或策略边的 `change_event` 时间线和 `VERSION` 快照；按记录作用域要求审计权限 |
+| `GET /tags/types`、`POST /tags/types` | 已认证用户可读类型；平台超管注册不可变类型版本 |
+| `GET /tags/definitions`、`POST /tags/definitions` | 标签定义读取 / 平台注册；定义可按 `table` 过滤 |
+| `GET /tags/interfaces`、`POST /tags/interfaces` | 接口读取 / 平台注册必需项、可选级默认值 |
+| `GET /tags/entity/:table/:id` | 读取单个实体的标签和接口，先检查实际实体可读性 |
+| `PUT /tags/entity/:table/:id/:key` | 递归校验并写入标签；支持定义级合并策略和显式 `null`；`union` 合并会先去重再校验 |
+| `DELETE /tags/entity/:table/:id/:key` | 删除单个标签值，不删除全局定义 |
+| `POST /tags/entity/:table/:id/interface` | 必需项预检后附加接口并物化默认值 |
+| `DELETE /tags/entity/:table/:id/interface/:interface` | 分离接口，保留已有标签值 |
+| `POST /tags/query` | `{key, op, value?, table?, case?, limit?}` selector；逐条做实体读权限过滤 |
 | `POST /admin/groups` | 平台超管创建集团及 bootstrap 节点（PC/UA all/UA admin/OA shared + 初始 ASSIGN/ASSOC） |
 | `GET /admin/tenants` | 按调用者角色返回全部/集团/本租户列表 |
 | `POST /admin/tenants` | 平台超管创建租户及 bootstrap 节点（PC/UA all/UA admin/UA member/OA root + 初始边 + 超管 assoc） |
@@ -383,7 +420,7 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 | `resource_change_event` | 捕获 resource CREATE/UPDATE/DELETE |
 | `assign_change_event` / `assoc_change_event` / `prohibit_change_event` | 捕获三类策略边变更 |
 
-所有授权关键事件均保持默认同步语义，没有使用 `ASYNC`；API 成功即表示图联动和时间线已在同一事务中完成。版本历史必须启动 `surrealkv://...?...versioned=true`；SurrealDB 4.0.0 的 memory/SurrealMX 不提供本实现所需的 `VERSION` 读取。内联配置只优化常见低/中度节点的局部访问，超桶自动回退，不保证每次查询都命中缓存，也不等于全局性能基准。
+所有授权关键事件均保持默认同步语义，没有使用 `ASYNC`；API 成功即表示图联动和时间线已在同一事务中完成。版本历史必须启动 `surrealkv://...?versioned=true&retention=90d`；SurrealDB 4.0.0 的 memory/SurrealMX 不提供本实现所需的 `VERSION` 读取。`retention=90d` 让 SurrealKV 在 compaction 时回收超过 90 天的历史版本，`0` 表示永久保留；它不是普通表 TTL，也不会自动删除 `change_event` 行。内联配置只优化常见低/中度节点的局部访问，超桶自动回退，不保证每次查询都命中缓存，也不等于全局性能基准。
 
 ## 9. SurrealDB 4.0.0 实现注意事项（已落到代码）
 
@@ -394,12 +431,13 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 5. **`type::table()` 返回 `table` 类型而非字符串**：不能用 `type::table($v) = "node"` 做等值判断；代码用 `<string>$v` 前缀（如 `node:` / `app_user:` / `resource:`）判断。
 6. **自动生成 record key 不含连字符**：`rand::uuid::v7()` 的连字符会触发 SurrealDB record ID 反引号转义，因此资源 object 节点和默认节点 key 使用去掉 `-` 的 UUID。
 7. **多方法路由块语法**：`DEFINE API OVERWRITE '/path' FOR any PERMISSIONS FULL FOR get ... MIDDLEWARE ... PERMISSIONS FULL THEN { ... } FOR post ...;`。
-8. **服务端启动**：`surreal start "surrealkv://ngac-data?versioned=true" --bind 127.0.0.1:18000 --user root --pass root --log warn --deny-arbitrary-query record,guest`。`--deny-arbitrary-query` 用于降低误用任意查询的风险；`versioned=true` 是历史接口的硬性前提。CI 改用 Runner 临时目录，不保留 Action 结束后的数据。
+8. **服务端启动**：`surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root --log warn --deny-arbitrary-query record,guest`。`--deny-arbitrary-query` 用于降低误用任意查询的风险；`versioned=true` 是历史接口的硬性前提，`retention=90d` 是版本快照保留期。CI/Pages 使用相同的临时存储参数，但不保留 Action 结束后的数据。
 
 ## 10. 扩展指南
 
 - **新增业务资源域**：沿用 `resource` + `object` 节点 + 轻量 `object -> govern -> oa` 的 1:1 模式；或新增独立业务表并在服务函数中调用 `fn::ngac::check`/`fn::resource::can_*` 判定权限。新增资源表若需历史，应同步增加 timeline 事件和受控表白名单。
-- **新增接口**：在 `41/42/43/44` 中定义 `fn::api::xxx($req: object) -> object`（接收 `$req.context.ctx`），在 `50_api_routes.surql` 中用 `DEFINE API OVERWRITE` 挂载，受保护路由 middleware 链保持 `api::req::body('json'), api::res::body('json'), fn::mw::auth()`。
+- **新增接口**：在 `41/42/43/44/45` 中定义 `fn::api::xxx($req: object) -> object`（接收 `$req.context.ctx`），在 `50_api_routes.surql` 中用 `DEFINE API OVERWRITE` 挂载，受保护路由 middleware 链保持 `api::req::body('json'), api::res::body('json'), fn::mw::auth()`。
+- **扩展标签类型**：先注册不可变 `tag_type` 版本，再注册 `tag_def` 或通过 `tag_interface` 复用一组标签。新增复合 kind 需要同步扩展 `fn::tag::validate_type` 的 Schema 校验和 `fn::tag::validate_value` 的运行时递归校验；不要绕过服务函数直接写 `entity_tag`。
 - **新增操作类型**：目前 `ops` 支持 `read/write/delete/manage`；如新增 `approve`，需同步扩展 `20` 中 `$op IN [...]` 校验、`30` `fn::ops::valid`、以及服务层的 op 校验。
 - **调整 TTL**：原生 access 与 grant/session 的过期时间统一定义在 `30_auth_authz.surql` 的 `DEFINE ACCESS app_user ... DURATION FOR TOKEN ... FOR GRANT ... FOR SESSION ...`。
 - **接入真实组织**：用 `/admin/groups`、`/admin/tenants`、`/admin/users` 创建租户与账号后，再通过节点/边接口按真实部门（UA）、文档域（OA）、资源目录（object）和策略类（PC）录入策略即可。

@@ -131,7 +131,7 @@ group:nova（Nova Group）
 http://127.0.0.1:18000/api/ngac/main
 ```
 
-> 认证头统一使用 `Authorization: Bearer <原生JWT>`。项目不再提供 opaque token 或其他认证头回退。
+> 认证头统一使用 `Authorization: Bearer <原生JWT>`，不接受其他认证头回退。
 
 ### 5.1 原生登录与查看当前上下文
 
@@ -317,7 +317,54 @@ curl -sS "$BASE/history/assign/<assign_id>" -H "Authorization: Bearer $CAROL"
 
 > 事件时间早于事务最终提交，不要自行对事件时间固定加 `1ms` 或 `1ns`。请使用响应提供的 `snapshot_at`；没有更多 revision 时，接口使用历史列表生成时间读取最新状态。
 
-### 5.8 管理接口与租户开通
+### 5.8 类型化标签：写入、接口与 selector
+
+样例 `40_typed_tags.surql` 注册了 10 个不可变命名类型、13 个标签定义、1 个接口和 17 条标签值。所有值都通过正式 `fn::tag::write` 写入，覆盖 record、variant、enum、flags、union、list、option、tuple、map、alias，以及 `str / float / bool` 三种基础标量；不支持 `result` 或 `int` 基础类型。
+
+```bash
+# 已认证用户读取类型和标签定义；注册写操作仅平台超管可用
+curl -sS "$BASE/tags/types" -H "Authorization: Bearer $ALICE"
+curl -sS "$BASE/tags/definitions?table=resource" -H "Authorization: Bearer $ALICE"
+
+# 读取 handbook 的 11 条标签和已附加接口
+curl -sS "$BASE/tags/entity/resource/res_acme_handbook" \
+  -H "Authorization: Bearer $ALICE" | python -m json.tool
+
+# carol 更新 deployment record：replicas 是 float，JSON 整数也可接受
+curl -sS -X PUT "$BASE/tags/entity/resource/res_acme_handbook/deployment" \
+  -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
+  -d '{"value":{"environment":"prod","replicas":4,"owner":"data-platform"}}'
+
+# option<str>：请求包含 value:null 表示显式空值；省略 value 才会使用默认值
+curl -sS -X PUT "$BASE/tags/entity/node/u_alice/nickname" \
+  -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
+  -d '{"value":null}'
+
+# selector：只返回调用者实际可读的实体，不是仅按 tenant 过滤
+curl -sS -X POST "$BASE/tags/query" \
+  -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  -d '{"key":"environment","op":"eq","value":"prod","table":"resource"}'
+```
+
+接口附加会先预检必需项，再填接口/标签默认值。`core:managed_resource@1` 必需 `environment`（接口默认 `prod`）和 `region`（无默认值），可选 `deployment`。新导入的 restricted 资源尚无 region，直接附加会返回 422 `interface_incomplete`，且不会部分写入 environment；先补 region 后即可成功：
+
+```bash
+curl -sS -X PUT "$BASE/tags/entity/resource/res_acme_restricted/region" \
+  -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
+  -d '{"value":"beijing"}'
+
+curl -sS -X POST "$BASE/tags/entity/resource/res_acme_restricted/interface" \
+  -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
+  -d '{"interface":"tag_interface:core_managed_resource_1"}'
+
+# 分离接口只删除接口关系，已经写入的 environment/region 标签仍保留
+curl -sS -X DELETE "$BASE/tags/entity/resource/res_acme_restricted/interface/core_managed_resource_1" \
+  -H "Authorization: Bearer $CAROL"
+```
+
+普通成员不能修改资源标签；Carol 不能读取 Globex 资源标签；Superadmin 可跨租户注册和查询。标签关系暂未接入 `/history` 白名单，标签类型不可变，标签值历史与 NGAC `VERSION` 历史分开理解。
+
+### 5.9 管理接口与租户开通
 
 ```bash
 # 平台超管创建集团（自动创建 pc_group_<slug>、ua_group_<slug>_all/admin、oa_group_<slug>_shared 及初始边）
@@ -357,7 +404,7 @@ curl -sS -X POST "$ORIGIN/signin" \
 
 ```powershell
 # PowerShell（Windows）
-surreal start "surrealkv://ngac-data?versioned=true" --bind 127.0.0.1:18000 --user root --pass root `
+surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root `
   --log warn --deny-arbitrary-query record,guest
 
 # 另开一个终端进入项目根目录
@@ -368,7 +415,7 @@ python scripts\e2e_test.py              # 原生 Bearer JWT 端到端验证
 
 ```bash
 # Bash（Linux/macOS）
-surreal start "surrealkv://ngac-data?versioned=true" --bind 127.0.0.1:18000 --user root --pass root \
+surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root \
   --log warn --deny-arbitrary-query record,guest &
 
 python scripts/import_surql.py
@@ -376,9 +423,9 @@ python scripts/validate_data.py
 python scripts/e2e_test.py
 ```
 
-> 必须启用 versioned SurrealKV 才能运行历史校验。内存引擎可运行普通鉴权和 CRUD，但无法提供本项目使用的 `SELECT ... VERSION` 能力。
+> 必须启用 versioned SurrealKV 才能运行历史校验。启动 URI 的 `retention=90d` 默认保留 90 天历史版本，由 compaction 回收过期快照，不是精确到秒的表 TTL，也不会删除普通 `change_event` 行。内存引擎可运行普通鉴权、标签和 CRUD，但无法提供本项目使用的 `SELECT ... VERSION` 能力。
 
-数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边及旧治理 ASSIGN 已清零、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc，并验证图遍历/反向引用内联缓存命中、创建前版本为空、创建后版本可读以及样例资源时间线完整。
+数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边及旧治理 ASSIGN 已清零、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、27 条 API，以及 10 个标签类型、13 个定义、17 条标签值、类型版本和 `str / float / bool` 标量边界。
 
 ### 6.2 端到端测试覆盖（`scripts/e2e_test.py`）
 
@@ -389,7 +436,8 @@ python scripts/e2e_test.py
 - CRUD：节点增删改查与重复/非法 kind/受保护节点；ASSIGN/ASSOC/PROHIBIT 永久与有限期创建、重复冲突、非法策略对、非法 `until`、删除、节点引用保护；租户管理员跨租户边 403；集团管理员集团级节点与部分跨租户 ASSOC。
 - 资源：创建生成无连字符 object id、同步事件更新节点、读/更新/删除、Alice 创建与删除边界、Bob prohibition 拒绝、列表 NGAC 过滤、Globex/Acme 隔离、集团共享资源。
 - 事件与历史：资源 v1/v2 快照、object 独立时间线、ASSIGN 创建/删除及删除前快照、资源删除后追溯、轻量边自动清理、普通用户与跨租户 403、非法表/时间参数 400。
-- 管理：集团/租户/用户开通、重复冲突、角色列表作用域、新租户管理员原生登录并管理本租户、跨租户用户开通拒绝、超管跨租户节点、旧会话清理接口不存在。
+- 类型化标签：类型注册权限、禁止 `result/int`、record 可选/未知/必填字段、所有复合类型正反向值、显式 `null`、合并策略、接口预检/默认值/分离、selector 数值与 variant case 查询、跨租户和 NGAC 读权限过滤。
+- 管理：集团/租户/用户开通、重复冲突、角色列表作用域、新租户管理员原生登录并管理本租户、跨租户用户开通拒绝和超管跨租户节点。
 
 ## 7. 适配真实企业的建议
 
