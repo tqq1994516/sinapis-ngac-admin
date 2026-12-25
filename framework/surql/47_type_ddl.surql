@@ -11,7 +11,18 @@
 -- So runtime type materialization is split in three steps:
 --   1) tenant or group administrators file a request (this file, data only),
 --   2) the platform superadmin approves or rejects it (this file),
---   3) a root-level applier executes DEFINE TYPE (scripts/apply_types.py).
+--   3) a root session calls fn::ddl::apply() / fn::ddl::apply_one(), which
+--      renders "DEFINE TYPE OVERWRITE <name> AS <body>" from the approved row and
+--      executes it with eval::surql(). No templating happens outside the database:
+--      the server only needs "--allow-eval-query '*'" so that eval::surql is
+--      permitted at all (it is denied to everyone by default, root included).
+--
+-- eval::surql() runs the string with the *caller's* privileges, so step 3 stays
+-- root-only: a RECORD session calling the same function gets
+-- "IAM error: Not enough permissions to perform this action" (verified on 4.0.0),
+-- and under the hardened preset it is already stopped one layer earlier because
+-- "--deny-arbitrary-query record,guest" also gates eval::surql.
+--
 -- The EVENT below auto-files a request for every newly registered enum tag type,
 -- which is the only part of "trigger delegation" that can actually run.
 
@@ -25,6 +36,7 @@ DEFINE FIELD IF NOT EXISTS tag_type ON type_ddl TYPE option<record<tag_type>> DE
 DEFINE FIELD IF NOT EXISTS reason ON type_ddl TYPE string DEFAULT "";
 DEFINE FIELD IF NOT EXISTS decision_note ON type_ddl TYPE string DEFAULT "";
 DEFINE FIELD IF NOT EXISTS error ON type_ddl TYPE string DEFAULT "";
+DEFINE FIELD IF NOT EXISTS applied_definition ON type_ddl TYPE option<string> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS requested_by ON type_ddl TYPE option<record<app_user>> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS requested_tenant ON type_ddl TYPE option<record<tenant>> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS requested_group ON type_ddl TYPE option<record<group>> DEFAULT NONE;
@@ -82,14 +94,11 @@ DEFINE FUNCTION OVERWRITE fn::ddl::request($ctx: object, $input: object) -> obje
   };
 
   LET $body = IF type::is_string($input.body) { string::trim($input.body) } ELSE { "" };
-  IF $body = "" OR string::len($body) > 4000 {
-    RETURN fn::http::error(400, "invalid_type_body", "Type body must be a non-empty string of at most 4000 characters", {});
-  };
-  -- The applier builds "DEFINE TYPE <name> AS <body>;". A semicolon would let a
-  -- requester append a second statement, so it is refused here and again in the
-  -- applier.
-  IF string::matches($body, /[;]/) OR string::matches($body, /[\u0000-\u001f]/) {
-    RETURN fn::http::error(400, "invalid_type_body", "Type body must be a single statement fragment without semicolons or control characters", {});
+  -- The applier builds "DEFINE TYPE OVERWRITE <name> AS <body>;" and hands it to
+  -- eval::surql(). A semicolon would let a requester append a second statement, so
+  -- it is refused here and again by fn::ddl::check() right before execution.
+  IF fn::ddl::check($name, $body) != NONE {
+    RETURN fn::http::error(400, "invalid_type_body", "Type body must be a non-empty string of at most 4000 characters without semicolons or control characters", {});
   };
 
   LET $pending = array::first(SELECT * FROM type_ddl WHERE name = $name AND status IN ["pending", "approved"] LIMIT 1);
@@ -157,6 +166,111 @@ DEFINE FUNCTION OVERWRITE fn::ddl::decide($ctx: object, $id: string, $decision: 
     approved_at = time::now(),
     updated_at = time::now();
   RETURN fn::http::ok(200, { request: fn::util::one($updated) });
+};
+
+-- ---------------------------------------------------------------------------
+-- Materialization: render + execute DEFINE TYPE inside the database
+-- ---------------------------------------------------------------------------
+-- fn::ddl::check() is the single source of truth for what may reach eval::surql().
+DEFINE FUNCTION OVERWRITE fn::ddl::check($name: string, $body: string) -> option<string> {
+  IF !string::matches($name, /^[a-z][a-z0-9_]{1,63}$/) {
+    RETURN "invalid_type_name";
+  };
+  IF $name IN ["string", "int", "float", "bool", "datetime", "duration", "record", "object", "array", "any", "none", "number", "decimal", "bytes", "uuid", "geometry", "set", "range", "file", "regex", "function", "literal", "option", "result", "references"] {
+    RETURN "reserved_type_name";
+  };
+  IF $body = "" OR string::len($body) > 4000 {
+    RETURN "invalid_type_body";
+  };
+  IF string::matches($body, /[;]/) OR string::matches($body, /[\u0000-\u001f]/) {
+    RETURN "invalid_type_body";
+  };
+  RETURN NONE;
+};
+
+DEFINE FUNCTION OVERWRITE fn::ddl::render($name: string, $body: string) -> string {
+  RETURN "DEFINE TYPE OVERWRITE " + $name + " AS " + $body + ";";
+};
+
+DEFINE FUNCTION OVERWRITE fn::ddl::normalize_id($id: string) -> record<type_ddl> {
+  RETURN type::record("type_ddl", string::replace($id, "type_ddl:", ""));
+};
+
+-- Approved requests with the exact statement the applier will run.
+DEFINE FUNCTION OVERWRITE fn::ddl::pending($limit: any) -> array {
+  LET $n = IF type::int($limit) = NONE { 20 } ELSE { type::int($limit) };
+  LET $rows = SELECT * FROM type_ddl WHERE status = "approved" ORDER BY created_at ASC LIMIT $n;
+  RETURN array::map($rows, |$r| {
+    id: $r.id,
+    name: $r.name,
+    body: $r.body,
+    statement: fn::ddl::render($r.name, $r.body)
+  });
+};
+
+-- Apply a single approved request. The whole body is one statement, so a bad
+-- request cannot append a second statement; an eval::surql() failure aborts this
+-- statement (nothing is written, the row stays "approved") and the caller reports
+-- it through fn::ddl::mark_failed().
+DEFINE FUNCTION OVERWRITE fn::ddl::apply_one($id: string, $dry_run: bool) -> object {
+  LET $rid = fn::ddl::normalize_id($id);
+  LET $row = array::first(SELECT * FROM type_ddl WHERE id = $rid LIMIT 1);
+  IF $row = NONE {
+    RETURN { id: $rid, name: "", status: "missing", statement: "", error: "ddl_request_not_found" };
+  };
+  IF $row.status != "approved" {
+    RETURN { id: $row.id, name: $row.name, status: $row.status, statement: "", error: "ddl_request_not_approved" };
+  };
+
+  LET $problem = fn::ddl::check($row.name, $row.body);
+  IF $problem != NONE {
+    UPDATE $row.id SET status = "failed", error = $problem, updated_at = time::now();
+    RETURN { id: $row.id, name: $row.name, status: "failed", statement: "", error: $problem };
+  };
+
+  LET $statement = fn::ddl::render($row.name, $row.body);
+  IF $dry_run {
+    RETURN { id: $row.id, name: $row.name, status: "dry-run", statement: $statement, error: "" };
+  };
+
+  -- eval::surql() runs the string with the caller's privileges; a non-root caller
+  -- aborts here with "IAM error: Not enough permissions to perform this action".
+  -- Its return value is NONE inside a function body, so the audit trail records the
+  -- statement that was executed (validate_types.py then proves the type exists).
+  LET $applied = eval::surql($statement);
+  UPDATE $row.id SET
+    status = "applied",
+    error = "",
+    applied_at = time::now(),
+    updated_at = time::now(),
+    applied_definition = $statement;
+  RETURN { id: $row.id, name: $row.name, status: "applied", statement: $statement, error: "" };
+};
+
+-- Bookkeeping for a failure the caller observed (eval::surql() aborted the
+-- statement, so the applier itself could not write it).
+DEFINE FUNCTION OVERWRITE fn::ddl::mark_failed($id: string, $reason: string) -> object {
+  LET $rid = fn::ddl::normalize_id($id);
+  LET $row = array::first(SELECT * FROM type_ddl WHERE id = $rid LIMIT 1);
+  IF $row = NONE {
+    RETURN { id: $rid, status: "missing" };
+  };
+  LET $updated = UPDATE $rid SET
+    status = "failed",
+    error = string::slice($reason, 0, 800),
+    updated_at = time::now();
+  RETURN { id: $rid, status: "failed", updated: $updated.id };
+};
+
+-- Drain approved requests in one call. All-or-nothing: one bad request aborts the
+-- statement and nothing is applied, so use fn::ddl::apply_one() per row when you
+-- want per-request isolation.
+DEFINE FUNCTION OVERWRITE fn::ddl::apply($limit: any, $dry_run: bool) -> object {
+  LET $batch = fn::ddl::pending($limit);
+  LET $results = array::map($batch, |$r| fn::ddl::apply_one(<string>$r.id, $dry_run));
+  LET $applied = array::filter($results, |$r| $r.status IN ["applied", "dry-run"]);
+  LET $failed = array::filter($results, |$r| $r.status = "failed");
+  RETURN { applied: array::len($applied), failed: array::len($failed), results: $results };
 };
 
 -- ---------------------------------------------------------------------------

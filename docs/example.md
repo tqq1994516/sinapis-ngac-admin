@@ -513,8 +513,13 @@ curl -sS -X POST "$BASE/admin/types/requests" \
 curl -sS -X POST "$BASE/admin/types/requests/<request_id>/approve" \
   -H "Authorization: Bearer $SUPER" -H 'Content-Type: application/json' -d '{"note":"ok"}'
 
-# 必须在服务器本机以 root 运行；record 会话执行 DEFINE TYPE 会得到 IAM error
+# 落库在数据库内部完成：fn::ddl::render() 拼语句、eval::surql() 执行；
+# 只需 root 触发一次（脚本只是逐行驱动），record 会话执行会得到 IAM error
 python scripts/apply_types.py
+
+# 等价的纯 curl 触发（不需要任何外部脚本）
+curl -sS -X POST "$ORIGIN/sql" -u root:root -H "Surreal-NS: ngac" -H "Surreal-DB: main" \
+  -H 'Content-Type: text/plain' --data-binary 'RETURN fn::ddl::apply(20, false);'
 ```
 
 ```bash
@@ -572,7 +577,7 @@ curl -sS -X POST "$ORIGIN/sql" -u root:root -H "Surreal-NS: ngac" -H "Surreal-DB
 ```powershell
 # PowerShell（Windows）
 surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root `
-  --log warn --deny-arbitrary-query record,guest
+  --log warn --deny-arbitrary-query record,guest --allow-eval-query '*'
 
 # 另开一个终端进入项目根目录
 python scripts\import_surql.py          # 如需清空重建：python scripts\import_surql.py --reset
@@ -583,7 +588,7 @@ python scripts\e2e_test.py              # 原生 Bearer JWT 端到端验证
 ```bash
 # Bash（Linux/macOS）
 surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root \
-  --log warn --deny-arbitrary-query record,guest &
+  --log warn --deny-arbitrary-query record,guest --allow-eval-query '*' &
 
 python scripts/import_surql.py
 python scripts/validate_data.py

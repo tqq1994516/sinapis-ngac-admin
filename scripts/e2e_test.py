@@ -89,6 +89,28 @@ def api(method: str, route: str, body: object = None, token: str | None = None) 
     return request(method, API + route, body, token)
 
 
+def raw_sql(query: str, token: str | None = None, as_root: bool = False) -> list:
+    """POST SurrealQL text to /sql, as a native Bearer session or as root."""
+    hdr = {"Accept": "application/json", "Content-Type": "text/plain; charset=utf-8"}
+    if as_root:
+        import base64
+
+        user = os.environ.get("SURREAL_USER", "root")
+        password = os.environ.get("SURREAL_PASS", "root")
+        hdr["Authorization"] = "Basic " + base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+    elif token:
+        hdr["Authorization"] = f"Bearer {token}"
+    hdr["Surreal-NS"] = NS
+    hdr["Surreal-DB"] = DB
+    req = urllib.request.Request(BASE + "/sql", data=query.encode("utf-8"), headers=hdr, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        payload = json.loads(exc.read().decode("utf-8") or "[]")
+    return payload if isinstance(payload, list) else [payload]
+
+
 def error_code(payload: object) -> str | None:
     if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
         return payload["error"].get("code")
@@ -1173,6 +1195,29 @@ def main() -> int:
     status, payload = api("POST", f"/admin/types/requests/{reject_id}/reject", {"note": "no"}, superadmin)
     check(status == 200 and data_of(payload).get("request", {}).get("status") == "rejected",
           "platform admin can reject a request", payload)
+
+    # --------------------------------------------- native DDL applier is root-only
+    section("In-database native type applier (eval::surql) is root-only")
+
+    wrong = raw_sql(f"RETURN fn::ddl::apply_one('type_ddl:{request_id}', false);", token=carol)
+    check(all(row.get("status") != "OK" for row in wrong),
+          "a RECORD session cannot run the DDL applier", wrong)
+
+    types_after = raw_sql("RETURN object::keys((INFO FOR DB).types);", as_root=True)[0].get("result") or []
+    check(ddl_name not in types_after,
+          "the record attempt did not materialize the type", {"type": ddl_name, "types": types_after})
+
+    still = raw_sql(f"RETURN (SELECT VALUE status FROM type_ddl WHERE id = type::record('type_ddl', '{request_id}'));",
+                    as_root=True)[0].get("result") or []
+    check(still == ["approved"], "the approved request is untouched after the denied attempt", still)
+
+    preview = raw_sql("RETURN fn::ddl::apply(20, true);", as_root=True)[0].get("result") or {}
+    preview_rows = preview.get("results") or []
+    check(preview.get("failed") == 0
+          and any(row.get("name") == ddl_name
+                  and row.get("statement") == f"DEFINE TYPE OVERWRITE {ddl_name} AS 'low' | 'high';"
+                  for row in preview_rows),
+          "root gets the exact statement the applier would run (dry-run)", preview)
 
     # ------------------------------------------------------------------ summary
     print(f"\n==== RESULT: {PASSED} passed, {FAILED} failed ====")

@@ -456,7 +456,7 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 
 **成本**：行级谓词按行求值，每行都会重建一次上下文并走一次 NGAC 闭包；视图查询应配合 `where` / `limit` / 游标分页，不建议无过滤全量拉取。若后续 4.x 支持函数投影，可把这三条谓词直接暴露为函数字段，视图可保留为兼容层。
 
-### 8.6 原生类型（`DEFINE TYPE`）请求队列
+### 8.6 原生类型（`DEFINE TYPE`）请求队列与库内落库
 
 `47_type_ddl.surql` 把"运行时创建原生类型"做成三段式，因为 **DDL 无法在 record 会话里执行**：
 
@@ -469,9 +469,35 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 
 因此队列的职责只有三件：
 
-1. **登记**：`POST /admin/types/requests`（平台超管、租户管理员、集团管理员）。函数校验类型名（`^[a-z][a-z0-9_]{1,63}$`、不占用内置类型名）与类型体（≤4000 字符、不含 `;` 和控制字符，避免追加第二条语句），同名 `pending/approved` 返回 409。
+1. **登记**：`POST /admin/types/requests`（平台超管、租户管理员、集团管理员）。`fn::ddl::check()` 是唯一的校验入口（类型名 `^[a-z][a-z0-9_]{1,63}$`、不占用内置类型名；类型体 ≤4000 字符、不含 `;` 和控制字符，避免追加第二条语句），同名 `pending/approved` 返回 409。
 2. **审批**：`POST /admin/types/requests/:id/approve|reject`，只有 `platform_admin` 能调用；记录 `approved_by / approved_at / decision_note`。
-3. **落库**：`scripts/apply_types.py` 用 root 凭据读取 `approved` 行，重新校验后执行 `DEFINE TYPE OVERWRITE <name> AS <body>;`，把行标记为 `applied` 或 `failed` 并写入错误。
+3. **落库**：**在数据库内部完成**，不再有外部模板拼接。
+
+落库链路全部是 SurQL 函数，root 只需触发一次调用：
+
+| 函数 | 作用 |
+| --- | --- |
+| `fn::ddl::check(name, body)` | 名称/类型体校验，返回错误码或 `NONE` |
+| `fn::ddl::render(name, body)` | 生成 `DEFINE TYPE OVERWRITE <name> AS <body>;` |
+| `fn::ddl::pending(limit)` | 列出 `approved` 请求及将要执行的语句（运维预览） |
+| `fn::ddl::apply_one(id, dry_run)` | 校验 → `eval::surql(statement)` → 标记 `applied` 并写 `applied_definition` |
+| `fn::ddl::apply(limit, dry_run)` | 批量排水（全有或全无：一条坏请求会中止整条语句） |
+| `fn::ddl::mark_failed(id, reason)` | 记录被 `eval::surql` 中止、函数自身来不及写回的失败 |
+
+`eval::surql()` 就是"数据库内部执行 DDL"的入口：它接受**运行时字符串**，因此语句由库内函数渲染、由库内执行，Python 只负责用 root 调一次函数。它有两个硬性前提：
+
+- 服务端必须带 `--allow-eval-query '*'`。`eval::surql / eval::gql` **默认对所有人关闭**，不带这个开关时 root 调用也会得到 `Function 'eval::surql' is not allowed to be executed`；`SURREAL_CAPS_ALLOW_EVAL_QUERY` 取值为用户组名，`all/root/surql` 都会被判 `invalid eval query target name`，只有 `*` 可用。
+- 它按**调用者**身份执行。record 会话调用同一函数仍然是 `IAM error: Not enough permissions to perform this action`；在加固预设下还会先被 `--deny-arbitrary-query record,guest` 挡在能力层之前。`scripts/e2e_test.py` 的 "In-database native type applier (eval::surql) is root-only" 小节把这两条都断言下来（record 调不动、类型没被创建、请求仍为 `approved`）。
+
+`scripts/apply_types.py` 因此退化成通用驱动：默认按行调用 `fn::ddl::apply_one`（失败隔离，失败时补写 `mark_failed`），`--batch` 则一次调用 `fn::ddl::apply`。等价的纯 curl 触发方式：
+
+```bash
+curl -sS -X POST "$SURREAL_URL/sql" -u root:root \
+  -H "Surreal-NS: ngac" -H "Surreal-DB: main" \
+  --data-binary "RETURN fn::ddl::apply(20, false);"
+```
+
+一个已知限制：`eval::surql` 抛错会中止整条语句，`apply_one` 内的状态写回也随之回滚，所以批量的 `fn::ddl::apply` 是"全有或全无"；需要逐条隔离时用 `apply_one`（CLI 默认行为）。若在**已有数据**的 SCHEMAFULL 表上新增字段（例如 `applied_definition`），4.0 要求 `DEFINE FIELD ... MIGRATE EXISTING ROWS`，清理重建（`import_surql.py --reset`）不受影响。
 
 `type_ddl_from_tag_type` 事件在注册 `kind = "enum"` 的命名类型时自动登记一条候选（body 为按声明顺序排列的字符串字面量联合），这是"trigger 委派"唯一能真正完成的部分：事件只能写数据，不能建类型。超管审批后由 applier 落库，随后该枚举类型可被 `enum::values('name')` 读出、也可作为字段类型获得声明顺序排序。
 
@@ -523,7 +549,7 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 5. **`type::table()` 返回 `table` 类型而非字符串**：不能用 `type::table($v) = "node"` 做等值判断；代码用 `<string>$v` 前缀（如 `node:` / `app_user:` / `resource:`）判断。
 6. **自动生成 record key 不含连字符**：`rand::uuid::v7()` 的连字符会触发 SurrealDB record ID 反引号转义，因此资源 object 节点和默认节点 key 使用去掉 `-` 的 UUID。
 7. **多方法路由块语法**：`DEFINE API OVERWRITE '/path' FOR any PERMISSIONS FULL FOR get ... MIDDLEWARE ... PERMISSIONS FULL THEN { ... } FOR post ...;`。
-8. **服务端启动**：`surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root --log warn --deny-arbitrary-query record,guest`。`--deny-arbitrary-query` 用于降低误用任意查询的风险；`versioned=true` 是历史接口的硬性前提，`retention=90d` 是版本快照保留期。CI/Pages 使用相同的临时存储参数，但不保留 Action 结束后的数据。
+8. **服务端启动**：`surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root --log warn --deny-arbitrary-query record,guest --allow-eval-query '*'`。`--deny-arbitrary-query` 用于降低误用任意查询的风险；`--allow-eval-query '*'` 只放开 `eval::surql / eval::gql` 这两个函数（默认连 root 都被拒），它是原生类型在库内落地的入口，调用时仍按调用者身份判权；`versioned=true` 是历史接口的硬性前提，`retention=90d` 是版本快照保留期。CI/Pages 使用相同的临时存储参数，但不保留 Action 结束后的数据。
 
 ## 10. 扩展指南
 

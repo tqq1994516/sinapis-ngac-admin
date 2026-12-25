@@ -9,7 +9,9 @@ Checks:
   1. every `applied` request has a matching named type in INFO FOR DB,
   2. no request is stuck in `approved` (the applier drains them),
   3. `failed` requests carry an error message,
-  4. tag_value / tag_kind named types exist and cover the tag scalars.
+  4. tag_value / tag_kind named types exist and cover the tag scalars,
+  5. the in-database applier functions exist (fn::ddl::check/render/apply_one/apply),
+  6. every applied request recorded the statement it executed.
 
 Environment overrides: SURREAL_URL, SURREAL_USER, SURREAL_PASS, SURREAL_NS, SURREAL_DB.
 """
@@ -73,7 +75,8 @@ def sql(query: str) -> list[object]:
 def main() -> int:
     print(f"== native type queue consistency ({BASE} {NS}/{DB}) ==")
     types = sql("(INFO FOR DB).types;")[0] or {}
-    rows = sql("SELECT name, status, error FROM type_ddl;")[0] or []
+    functions = sql("object::keys((INFO FOR DB).functions);")[0] or []
+    rows = sql("SELECT name, status, error, applied_definition FROM type_ddl;")[0] or []
 
     applied = [row for row in rows if row.get("status") == "applied"]
     approved = [row for row in rows if row.get("status") == "approved"]
@@ -86,6 +89,16 @@ def main() -> int:
           "every failed request carries an error message", failed)
     check(len({row["name"] for row in applied}) == len(applied),
           "no type name was applied twice", [row["name"] for row in applied])
+
+    needed = ["ddl::check", "ddl::render", "ddl::apply_one", "ddl::apply", "ddl::mark_failed"]
+    missing = [name for name in needed if name not in functions]
+    check(not missing, "the in-database DDL applier functions exist", missing)
+    drift = [
+        row["name"] for row in applied
+        if not str(row.get("applied_definition") or "").startswith(
+            f"DEFINE TYPE OVERWRITE {row['name']} AS ")
+    ]
+    check(not drift, "every applied request records the statement it executed", drift)
 
     tag_value = str(types.get("tag_value", ""))
     tag_kind = str(types.get("tag_kind", ""))

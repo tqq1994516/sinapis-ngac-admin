@@ -60,6 +60,7 @@ jobs:
             --pass "$SURREAL_PASS" \
             --log warn \
             --deny-arbitrary-query record,guest \
+            --allow-eval-query '*' \
             > surreal.log 2>&1 &
           echo $! > surreal.pid
 

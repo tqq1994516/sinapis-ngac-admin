@@ -76,7 +76,7 @@
 ```powershell
 # 终端 1：启动启用版本化的 SurrealKV（本地数据保存在 ngac-data）
 surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root `
-  --log warn --deny-arbitrary-query record,guest
+  --log warn --deny-arbitrary-query record,guest --allow-eval-query '*'
 
 # 终端 2：项目根目录
 python scripts\import_surql.py --reset
@@ -87,7 +87,7 @@ python scripts\e2e_test.py
 ```bash
 # Linux / macOS
 surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root \
-  --log warn --deny-arbitrary-query record,guest &
+  --log warn --deny-arbitrary-query record,guest --allow-eval-query '*' &
 
 python scripts/import_surql.py --reset
 python scripts/validate_data.py
@@ -104,8 +104,10 @@ python scripts/e2e_test.py
 
 | 预设 | 启动参数 | Custom API | `/graphql`（record 用户） |
 | --- | --- | --- | --- |
-| 加固预设（默认） | `--deny-arbitrary-query record,guest` | 可用 | 403 `The HTTP route 'graphql' is forbidden` |
+| 加固预设（默认） | `--deny-arbitrary-query record,guest --allow-eval-query '*'` | 可用 | 403 `The HTTP route 'graphql' is forbidden` |
 | 只读查询预设 | `--deny-arbitrary-query guest` | 可用 | 可用，且只返回 NGAC 允许的行 |
+
+`--allow-eval-query '*'` 是原生类型（`DEFINE TYPE`）在库内落地的唯一前提：`eval::surql` 默认对所有人关闭（连 root 也不行），开启后仍按调用者身份判权，record 会话依旧 `IAM error`。
 
 SurrealDB 4.0 把 `/graphql` 归入 record 用户的可执行查询能力，因此**能否用 GraphQL 由启动参数决定，而不是由 Schema 决定**。加固预设保留"客户端只能通过 Custom API 交互"的边界；需要 GraphQL 时改启动参数即可，表的 `PERMISSIONS NONE` 仍然拦住直接读表。
 
@@ -249,8 +251,8 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 - `python scripts/import_surql.py [--reset]`：按 schema → tag schema/events → NGAC/tag core → auth → services → routes → seed 顺序导入，每条都是可重复执行的当前状态。
 - `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生认证边界和标签类型/值，并对 6 条热点权限查询断言命中声明索引（不得退化为 `TableScan`）。
 - `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照，以及标签递归校验、日期/引用标量、默认值、接口、selector、原生类型请求队列和权限隔离。
-- `python scripts/apply_types.py [--dry-run]`：用 **root 会话**把已批准的 `DEFINE TYPE` 请求落库；record 用户无法执行 DDL，这是唯一入口。
-- `python scripts/validate_types.py`：校验队列与类型注册表一致（无滞留 approved、applied 都有对应类型、`tag_value`/`tag_kind` 覆盖新标量）。
+- `python scripts/apply_types.py [--dry-run] [--batch]`：用 **root 会话**触发库内 applier，把已批准的 `DEFINE TYPE` 请求落库——语句由 `fn::ddl::render()` 生成、由 `eval::surql()` 在库内执行，脚本只负责逐行驱动；record 用户调不动（`IAM error`）。
+- `python scripts/validate_types.py`：校验队列与类型注册表一致（无滞留 approved、applied 都有对应类型、每条 applied 记录了自己执行的 `DEFINE TYPE OVERWRITE ...` 语句、库内 applier 函数齐全、`tag_value`/`tag_kind` 覆盖新标量）。
 - `python scripts/validate_changes.py`：校验 7 张审计表的 `CHANGEFEED 90d INCLUDE ORIGINAL`、样例写入确实进入变更流，并用一次性探针表验证「更新记录旧值 JSON Patch、删除保留整行」语义。
 - `python scripts/show_changes.py --table resource --limit 20`：运维侧读取原生变更流（versionstamp / 动作 / 变更路径），支持 `--since <versionstamp|RFC3339>` 与 `--record`。
 - `python scripts/graphql_test.py`：校验 GraphQL Schema 只有只读视图与 `signIn`/`signUp`、行级可见性与 Custom API 一致、filter/aggregate/游标分页可用；在加固预设下自动记为 SKIP。默认请求 `http://127.0.0.1:18000`，验证只读预设时用 `SURREAL_URL=http://127.0.0.1:18002 python scripts/graphql_test.py`。
