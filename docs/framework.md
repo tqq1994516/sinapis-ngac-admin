@@ -74,7 +74,8 @@ framework/surql/
   45_api_services_tags.surql  # 标签注册、实体值、接口和 selector 服务
   46_graphql_readonly.surql   # GraphQL 只读视图、$auth 上下文与 Schema 白名单
   47_type_ddl.surql           # 原生类型（DEFINE TYPE）请求队列
-  50_api_routes.surql         # 35 条 DEFINE API 路由（方法级 PERMISSIONS 钩子）
+  48_tag_lifecycle.surql      # 类型废弃、全量预检、迁移与审计
+  50_api_routes.surql         # 38 条 DEFINE API 路由（方法级 PERMISSIONS 钩子）
   51_api_policy_routes.surql  # /auth/routes 清单与 /admin/routes|scopes|fields 配置接口
 
 example/seed/
@@ -179,7 +180,8 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 
 | 表 | 作用 |
 | --- | --- |
-| `tag_type` | 不可变命名类型，`namespace + name + version` 唯一；标签值保存 `type_ref` 和 `type_version` |
+| `tag_type` | 不可变命名类型，`namespace + name + version` 唯一；`active / deprecated` 生命周期、replacement 和废弃审计；标签值保存 `type_ref` 和 `type_version` |
+| `tag_type_migration` | 一次执行迁移的审计回执：source/target、影响行数、值映射、错误或完成状态，保留 `CHANGEFEED 90d` |
 | `tag_def` | 全局标签定义，声明类型、目标表、默认值与 `replace / union / append` 合并策略 |
 | `tag_interface` | 一组必需/可选标签及接口级默认值，可整体附加到实体 |
 | `entity_tag` | 实体到 `tag_def` 的关系，保存校验后的值、查询投影和创建/修改人 |
@@ -198,6 +200,15 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 - 接口附加先预检所有必需项，再填默认值，避免部分写入；实体标签写入按平台/租户/集团作用域管理。
 - selector 支持 `eq / exists / contains / gt / gte / lt / lte`，候选结果逐条经过实体读权限检查；资源还会调用 `fn::resource::can_read`，不是仅按 tenant 过滤。
 - 标签表当前没有接入 `change_event` 或 `/history` 白名单；命名类型不可变，标签值历史不等同于 NGAC 版本历史。
+
+**类型生命周期与迁移：**
+
+- 类型记录永不通过 API 物理删除：`DELETE /tags/types/:id` 固定返回 405。`POST .../deprecate` 只把不可变版本标成 `deprecated`，记录操作者、时间、原因和可选 `replaced_by`；旧 `tag_type`、旧值、原生 `DEFINE TYPE` 和版本历史都保留。
+- 废弃后，新的 `tag_type` 嵌套引用、新的 `tag_def` 以及普通 `fn::tag::write` 都拒绝该类型，错误为 `tag_type_deprecated`。读取实体标签和 selector 不重新检查生命周期，所以老数据不受影响；删除不再需要的实体标签仍允许。
+- 若还有其他 active 命名类型递归引用待废弃类型，先返回 `tag_type_has_dependents`。必须先给依赖包建新版本或先废弃依赖包，避免迁移直接定义后留下永远不可写的复合包。
+- `POST .../migrate` 支持 `dry_run` 和 `value_map`。映射仅作用于 `enum` 值、`flags` 名称、`variant.case`，payload 与其他值保持原样；目标类型必须 active 且自身没有废弃依赖。
+- 执行前一次性预检所有直接引用该 source 的 `entity_tag`、`tag_def` 默认值和 `tag_interface` 默认值。任何值不满足目标 schema 都返回 422 `tag_migration_validation_failed`，不改业务数据，并记录 failed 回执。
+- 预检全通过才写：同一迁移更新值与全部索引投影、重绑 `tag_def.type_ref`、更新接口默认值，并在 `entity_tag` 留下 `migrated_from / migration / migrated_at / migrated_by`。`GET .../migrate` 查询审计回执。迁移不创建新的实体标签关系，也不删除旧类型。
 
 ### 4.8 访问策略表（路由 / 行 / 字段）
 
@@ -354,7 +365,7 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 
 ## 8. Custom API 路由与服务
 
-### 8.1 路由清单（35 条 `DEFINE API`）
+### 8.1 路由清单（38 条 `DEFINE API`）
 
 前缀：`/api/ngac/main`。**每个方法级块都带 `PERMISSIONS WHERE fn::route::allow('<key>')`**，路由身份（`api:<method>:<path>`）在定义处写死——因为 `$request` 里没有 path/uri，全局 middleware 看不到路由身份。
 

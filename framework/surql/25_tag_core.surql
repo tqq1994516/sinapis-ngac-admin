@@ -74,7 +74,7 @@ DEFINE FUNCTION OVERWRITE fn::tag::expr_valid($expr: any, $depth: int) -> bool {
       OR string::matches(<string>$expr, /^range<-?[0-9]+(\.[0-9]+)?,-?[0-9]+(\.[0-9]+)?>$/);
   };
   LET $type = fn::tag::type_record($expr);
-  IF $type = NONE {
+  IF $type = NONE OR $type.status = "deprecated" {
     RETURN false;
   };
   RETURN fn::tag::definition_valid($type.kind, $type.definition, $depth + 1);
@@ -138,6 +138,53 @@ DEFINE FUNCTION OVERWRITE fn::tag::definition_valid($kind: string, $definition: 
   };
   IF $kind = "alias" {
     RETURN fn::tag::expr_valid($definition.type, $depth + 1);
+  };
+  RETURN false;
+};
+
+-- Lifecycle checks are separate from value validation: an old value must still
+-- validate against its immutable source schema after that schema is deprecated.
+-- New schemas and new writes use this recursive check to close indirect uses too.
+DEFINE FUNCTION OVERWRITE fn::tag::expr_deprecated($expr: any, $depth: int) -> bool {
+  IF $depth > $max_nesting_depth OR type::is_string($expr) {
+    RETURN false;
+  };
+  LET $type = fn::tag::type_record($expr);
+  IF $type = NONE {
+    RETURN false;
+  };
+  IF $type.status = "deprecated" {
+    RETURN true;
+  };
+  RETURN fn::tag::definition_deprecated($type.kind, $type.definition, $depth + 1);
+};
+
+DEFINE FUNCTION OVERWRITE fn::tag::definition_deprecated($kind: string, $definition: any, $depth: int) -> bool {
+  IF $depth > $max_nesting_depth OR !type::is_object($definition) {
+    RETURN true;
+  };
+  IF $kind = "record" {
+    RETURN array::len(array::filter($definition.fields, |$f| fn::tag::expr_deprecated($f.type, $depth + 1))) > 0;
+  };
+  IF $kind = "variant" {
+    RETURN array::len(array::filter($definition.cases, |$c|
+      "payload" IN object::keys($c) AND fn::tag::expr_deprecated($c.payload, $depth + 1)
+    )) > 0;
+  };
+  IF $kind = "union" {
+    RETURN array::len(array::filter($definition.cases, |$t| fn::tag::expr_deprecated($t, $depth + 1))) > 0;
+  };
+  IF $kind IN ["list", "option"] {
+    RETURN fn::tag::expr_deprecated($definition.items, $depth + 1);
+  };
+  IF $kind = "tuple" {
+    RETURN array::len(array::filter($definition.items, |$t| fn::tag::expr_deprecated($t, $depth + 1))) > 0;
+  };
+  IF $kind = "map" {
+    RETURN fn::tag::expr_deprecated($definition.values, $depth + 1);
+  };
+  IF $kind = "alias" {
+    RETURN fn::tag::expr_deprecated($definition.type, $depth + 1);
   };
   RETURN false;
 };
@@ -437,6 +484,40 @@ DEFINE FUNCTION OVERWRITE fn::tag::interface($value: any) -> any {
   RETURN SELECT * FROM ONLY type::record("tag_interface", $id);
 };
 
+-- Shared projection used by normal writes and lifecycle migrations. Keeping the
+-- kind/type_version/index columns in one function prevents migrated rows from
+-- having a different shape from rows written through the public API.
+DEFINE FUNCTION OVERWRITE fn::tag::projection($type_ref: any, $candidate: any) -> object {
+  LET $type = fn::tag::type_record($type_ref);
+  LET $kind = IF $type_ref = "str" { "str" }
+    ELSE IF $type_ref = "float" { "float" }
+    ELSE IF $type_ref = "bool" { "bool" }
+    ELSE IF $type_ref = "datetime" { "datetime" }
+    ELSE IF $type_ref = "record" OR string::matches(<string>$type_ref, /^record<[a-z_][a-z0-9_]{0,63}>$/) { "ref" }
+    ELSE IF string::matches(<string>$type_ref, /^range<-?[0-9]+(\.[0-9]+)?,-?[0-9]+(\.[0-9]+)?>$/) { "range" }
+    ELSE IF $type != NONE AND $type.kind = "variant" { "variant" }
+    ELSE IF $candidate = NONE OR $candidate = NULL { "none" }
+    ELSE IF type::is_array($candidate) { "array" }
+    ELSE IF type::is_object($candidate) { "object" }
+    ELSE IF type::is_bool($candidate) { "bool" }
+    ELSE IF type::is_datetime($candidate) { "datetime" }
+    ELSE IF type::is_record($candidate) { "ref" }
+    ELSE IF type::is_int($candidate) OR type::is_float($candidate) { "float" }
+    ELSE { "str" };
+  RETURN {
+    type_version: IF $type != NONE { $type.version } ELSE { NONE },
+    value_kind: $kind,
+    value_str: IF $kind = "str" { $candidate } ELSE { NONE },
+    value_float: IF $type_ref = "float"
+        OR string::matches(<string>$type_ref, /^range<-?[0-9]+(\.[0-9]+)?,-?[0-9]+(\.[0-9]+)?>$/)
+      { <float>$candidate } ELSE { NONE },
+    value_bool: IF $kind = "bool" AND type::is_bool($candidate) { $candidate } ELSE { NONE },
+    value_time: IF type::is_datetime($candidate) { $candidate } ELSE { NONE },
+    value_ref: IF type::is_record($candidate) { <record>$candidate } ELSE { NONE },
+    variant_case: IF $kind = "variant" { $candidate.case } ELSE { NONE }
+  };
+};
+
 -- Internal single-tag writer. `has_value` distinguishes an explicit null from
 -- an omitted value, which is required for option<T> and nullable defaults.
 DEFINE FUNCTION OVERWRITE fn::tag::write($ctx: object, $entity: record, $key: string, $input: any, $has_value: bool) -> object {
@@ -450,6 +531,12 @@ DEFINE FUNCTION OVERWRITE fn::tag::write($ctx: object, $entity: record, $key: st
   };
   IF !fn::tag::can_manage($ctx, $entity) {
     RETURN { ok: false, status: 403, code: "forbidden", message: "You cannot modify tags in this entity scope", details: {} };
+  };
+  -- Existing values remain readable and removable, but an ordinary create or
+  -- update may not produce a new value against a deprecated type. Only the
+  -- lifecycle migration API may rewrite such a relation to an active target.
+  IF fn::tag::expr_deprecated($def.type_ref, 0) {
+    RETURN { ok: false, status: 409, code: "tag_type_deprecated", message: "The tag type is deprecated; migrate the tag definition before writing new values", details: { key: $key, type_ref: $def.type_ref } };
   };
   IF !$has_value AND $def.has_default != true {
     RETURN { ok: false, status: 400, code: "tag_value_required", message: "A value is required because this tag has no default", details: { key: $key } };
@@ -471,31 +558,8 @@ DEFINE FUNCTION OVERWRITE fn::tag::write($ctx: object, $entity: record, $key: st
     RETURN { ok: false, status: 400, code: "tag_type_mismatch", message: "Tag value does not match its registered schema", details: $check };
   };
 
-  LET $type = fn::tag::type_record($def.type_ref);
-  LET $kind = IF $def.type_ref = "str" { "str" }
-    ELSE IF $def.type_ref = "float" { "float" }
-    ELSE IF $def.type_ref = "bool" { "bool" }
-    ELSE IF $def.type_ref = "datetime" { "datetime" }
-    ELSE IF $def.type_ref = "record" OR string::matches(<string>$def.type_ref, /^record<[a-z_][a-z0-9_]{0,63}>$/) { "ref" }
-    ELSE IF string::matches(<string>$def.type_ref, /^range<-?[0-9]+(\.[0-9]+)?,-?[0-9]+(\.[0-9]+)?>$/) { "range" }
-    ELSE IF $type != NONE AND $type.kind = "variant" { "variant" }
-    ELSE IF $candidate = NONE OR $candidate = NULL { "none" }
-    ELSE IF type::is_array($candidate) { "array" }
-    ELSE IF type::is_object($candidate) { "object" }
-    ELSE IF type::is_bool($candidate) { "bool" }
-    ELSE IF type::is_datetime($candidate) { "datetime" }
-    ELSE IF type::is_record($candidate) { "ref" }
-    ELSE IF type::is_int($candidate) OR type::is_float($candidate) { "float" }
-    ELSE { "str" };
-  LET $value_str = IF $kind = "str" { $candidate } ELSE { NONE };
-  LET $value_float = IF $def.type_ref = "float"
-      OR string::matches(<string>$def.type_ref, /^range<-?[0-9]+(\.[0-9]+)?,-?[0-9]+(\.[0-9]+)?>$/)
-    { <float>$candidate } ELSE { NONE };
-  LET $value_bool = IF $kind = "bool" AND type::is_bool($candidate) { $candidate } ELSE { NONE };
-  LET $value_time = IF type::is_datetime($candidate) { $candidate } ELSE { NONE };
-  LET $value_ref = IF type::is_record($candidate) { <record>$candidate } ELSE { NONE };
-  LET $variant_case = IF $kind = "variant" { $candidate.case } ELSE { NONE };
-  LET $type_version = IF $type != NONE { $type.version } ELSE { NONE };
+  LET $projection = fn::tag::projection($def.type_ref, $candidate);
+  LET $type_version = $projection.type_version;
   LET $status = IF $existing = NONE { 201 } ELSE { 200 };
   LET $definition_id = $def.id;
 
@@ -505,13 +569,13 @@ DEFINE FUNCTION OVERWRITE fn::tag::write($ctx: object, $entity: record, $key: st
       type_ref = $def.type_ref,
       type_version = $type_version,
       value = $candidate,
-      value_kind = $kind,
-      value_str = $value_str,
-      value_float = $value_float,
-      value_bool = $value_bool,
-      value_time = $value_time,
-      value_ref = $value_ref,
-      variant_case = $variant_case,
+      value_kind = $projection.value_kind,
+      value_str = $projection.value_str,
+      value_float = $projection.value_float,
+      value_bool = $projection.value_bool,
+      value_time = $projection.value_time,
+      value_ref = $projection.value_ref,
+      variant_case = $projection.variant_case,
       created_by = $ctx.user_id,
       updated_by = $ctx.user_id;
   } ELSE {
@@ -519,13 +583,13 @@ DEFINE FUNCTION OVERWRITE fn::tag::write($ctx: object, $entity: record, $key: st
       type_ref = $def.type_ref,
       type_version = $type_version,
       value = $candidate,
-      value_kind = $kind,
-      value_str = $value_str,
-      value_float = $value_float,
-      value_bool = $value_bool,
-      value_time = $value_time,
-      value_ref = $value_ref,
-      variant_case = $variant_case,
+      value_kind = $projection.value_kind,
+      value_str = $projection.value_str,
+      value_float = $projection.value_float,
+      value_bool = $projection.value_bool,
+      value_time = $projection.value_time,
+      value_ref = $projection.value_ref,
+      variant_case = $projection.variant_case,
       updated_at = time::now(),
       updated_by = $ctx.user_id;
   };

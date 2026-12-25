@@ -274,6 +274,49 @@ DEFINE API OVERWRITE '/tags/types'
       fn::api::tag_type_create($request)
     };
 
+-- Type lifecycle. DELETE deliberately has no destructive implementation.
+DEFINE API OVERWRITE '/tags/types/:id'
+  FOR any
+  PERMISSIONS FULL
+  FOR get
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS WHERE fn::route::allow('api:get:/tags/types/:id')
+    THEN {
+      fn::api::tag_type_get($request)
+    }
+  FOR delete
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS WHERE fn::route::allow('api:delete:/tags/types/:id')
+    THEN {
+      fn::api::tag_type_delete($request)
+    };
+
+DEFINE API OVERWRITE '/tags/types/:id/deprecate'
+  FOR any
+  PERMISSIONS FULL
+  FOR post
+    MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
+    PERMISSIONS WHERE fn::route::allow('api:post:/tags/types/:id/deprecate')
+    THEN {
+      fn::api::tag_type_deprecate($request)
+    };
+
+DEFINE API OVERWRITE '/tags/types/:id/migrate'
+  FOR any
+  PERMISSIONS FULL
+  FOR get
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS WHERE fn::route::allow('api:get:/tags/types/:id/migrate')
+    THEN {
+      fn::api::tag_type_migration_list($request)
+    }
+  FOR post
+    MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
+    PERMISSIONS WHERE fn::route::allow('api:post:/tags/types/:id/migrate')
+    THEN {
+      fn::api::tag_type_migrate($request)
+    };
+
 DEFINE API OVERWRITE '/tags/definitions'
   FOR any
   PERMISSIONS FULL

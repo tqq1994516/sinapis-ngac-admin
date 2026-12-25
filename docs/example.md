@@ -541,7 +541,59 @@ curl -sS -X POST "$ORIGIN/sql" -u root:root -H "Surreal-NS: ngac" -H "Surreal-DB
 
 `tag_type` 注册 `kind = "enum"` 时会由 `type_ddl_from_tag_type` 事件自动登记一条候选请求（例如 seed 的 `core:region@1` 会生成 `tag_core_region_v1 AS 'nanjing' | 'shanghai' | 'beijing'`），审批后同样由 `AUTHENTICATE` 钩子落库——手工 `manual` 请求和自动枚举请求走的是同一条通道。这个钩子在每个带 token 的成功请求、每次 signin 和每次 refresh 续期都会求值一次（空队列时整请求约 2–8 ms），并且只把两类语句交给 `eval::surql`：spec 渲染结果、匹配 `fn::ddl::enum_body()` 的机器枚举体。形状不符的手工行只会被标成 `failed / auto_apply_unsafe_body` 或 `failed / auto_apply_missing_spec`。
 
-### 5.12 全文检索与原生变更流
+### 5.12 标签类型废弃与迁移
+
+下面用独立的 `core:priority` 演示完整闭环。先注册 v1/v2 两个不可变版本、定义标签并写入旧值：
+
+```bash
+# v1 使用 active；v2 改名为 live
+curl -sS -X POST "$BASE/tags/types" -H "Authorization: Bearer $SUPER" \
+  -H 'Content-Type: application/json' \
+  -d '{"namespace":"core","name":"priority","version":1,"kind":"enum","definition":{"cases":["draft","active","retired"]}}'
+curl -sS -X POST "$BASE/tags/types" -H "Authorization: Bearer $SUPER" \
+  -H 'Content-Type: application/json' \
+  -d '{"namespace":"core","name":"priority","version":2,"kind":"enum","definition":{"cases":["draft","live","retired"]}}'
+curl -sS -X POST "$BASE/tags/definitions" -H "Authorization: Bearer $SUPER" \
+  -H 'Content-Type: application/json' \
+  -d '{"key":"priority","type":"tag_type:core_priority_1","applies_to":["resource"],"default_value":"draft"}'
+curl -sS -X PUT "$BASE/tags/entity/resource/res_acme_handbook/priority" \
+  -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' -d '{"value":"active"}'
+```
+
+废弃不等于删除。`DELETE /tags/types/core_priority_1` 返回 405；正确操作是标记废弃并声明替代版本：
+
+```bash
+curl -sS -X POST "$BASE/tags/types/core_priority_1/deprecate" \
+  -H "Authorization: Bearer $SUPER" -H 'Content-Type: application/json' \
+  -d '{"reason":"active renamed to live","replacement":"tag_type:core_priority_2"}'
+```
+
+此时：
+
+- `GET /tags/entity/resource/res_acme_handbook` 仍返回旧值 `active` 和 `type_ref = tag_type:core_priority_1`；
+- 新建指向 v1 的定义、在新类型里嵌套引用 v1、或通过 `PUT .../priority` 写新值都会被拒；
+- 若另一 active 命名类型还引用 v1，废弃先返回 `tag_type_has_dependents`，需要先升级/废弃那个依赖包。
+
+先 dry-run，确认影响范围和映射，再执行：
+
+```bash
+# 只预检，不修改；返回 definitions / values / interfaces 和 before/after 样本
+curl -sS -X POST "$BASE/tags/types/core_priority_1/migrate" \
+  -H "Authorization: Bearer $SUPER" -H 'Content-Type: application/json' \
+  -d '{"target":"tag_type:core_priority_2","value_map":{"active":"live"},"dry_run":true}'
+
+# 全量预检通过后执行：值 -> live，type_ref -> v2，tag_def 同步重绑，普通写入恢复
+curl -sS -X POST "$BASE/tags/types/core_priority_1/migrate" \
+  -H "Authorization: Bearer $SUPER" -H 'Content-Type: application/json' \
+  -d '{"target":"tag_type:core_priority_2","value_map":{"active":"live"}}'
+
+# 查询迁移回执；失败执行也会留下 failed 回执与逐行错误
+curl -sS "$BASE/tags/types/core_priority_1/migrate" -H "Authorization: Bearer $SUPER"
+```
+
+`value_map` 只转换 `enum` 值、`flags` 名称和 `variant.case`；variant payload、record、list、map 等其他值保持原样并重新按目标 schema 校验。任一老值、标签默认值或接口默认值不兼容目标，整个执行返回 422，业务数据不变。成功行的 `migrated_from / migration / migrated_at / migrated_by` 保留来源和审计链接。
+
+### 5.13 全文检索与原生变更流
 
 检索走 `GET /search`，命中后再逐条过 NGAC 读权限，所以同一个 `q` 在不同账号下结果不同：
 
@@ -696,7 +748,7 @@ python scripts/validate_changes.py
 
 > 必须启用 versioned SurrealKV 才能运行历史校验。启动 URI 的 `retention=90d` 默认保留 90 天历史版本，由 compaction 回收过期快照，不是精确到秒的表 TTL，也不会删除普通 `change_event` 行。内存引擎可运行普通鉴权、标签和 CRUD，但无法提供本项目使用的 `SELECT ... VERSION` 能力。
 
-数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、31 条 API、`search_text` 投影与 BM25 索引，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record / range<min,max>` 标量边界和原生类型请求队列一致性。
+数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、38 条 API、`search_text` 投影与 BM25 索引，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record / range<min,max>` 标量边界和原生类型请求队列一致性。
 
 ### 7.2 端到端测试覆盖（`scripts/e2e_test.py`）
 

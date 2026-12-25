@@ -127,6 +127,9 @@ DEFINE FUNCTION OVERWRITE fn::api::tag_def_create($req: object) -> object {
   IF $type_ref = NONE {
     RETURN fn::http::error(404, "tag_type_not_found", "Named tag type was not found", {});
   };
+  IF fn::tag::expr_deprecated($type_ref, 0) {
+    RETURN fn::http::error(409, "tag_type_deprecated", "A new tag definition cannot reference a deprecated type", { type_ref: $type_ref });
+  };
   LET $has_default = "default_value" IN object::keys($body);
   IF $has_default {
     LET $check = fn::tag::validate($type_ref, $body.default_value, 0);

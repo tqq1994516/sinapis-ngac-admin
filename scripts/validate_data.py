@@ -182,6 +182,8 @@ def main() -> int:
     check(len(tag_types) == 10 and {t.get("kind") for t in tag_types} == expected_tag_kinds
           and all(t.get("version") == 1 and t.get("kind") != "result" for t in tag_types),
           "ten immutable versioned tag types cover composites but exclude result", tag_types)
+    check(all(t.get("status") == "active" and t.get("deprecated_at") is None for t in tag_types),
+          "newly registered tag types start active and have no deprecation timestamp", tag_types)
     primitive_refs = {str(d.get("type_ref")) for d in tag_definitions
                       if not str(d.get("type_ref", "")).startswith("tag_type:")}
     check(len(tag_definitions) == 13
@@ -189,8 +191,11 @@ def main() -> int:
           and all(r in SUPPORTED_TAG_PRIMITIVES or r.startswith("record<") for r in primitive_refs),
           "tag definitions use named types or only supported tag primitives", primitive_refs)
     apis = db_info.get("apis", {})
-    check(len(apis) == 35 and {"/auth/routes", "/admin/routes", "/admin/scopes", "/admin/fields"} <= set(apis),
-          "all 35 Custom API routes including policy manifests and configuration are registered",
+    check(len(apis) == 38 and {
+        "/auth/routes", "/admin/routes", "/admin/scopes", "/admin/fields",
+        "/tags/types/:id", "/tags/types/:id/deprecate", "/tags/types/:id/migrate",
+    } <= set(apis),
+          "all 38 Custom API routes including tag lifecycle endpoints are registered",
           sorted(apis))
     check(all("fn::route::allow(" in str(definition) for definition in apis.values()),
           "every Custom API route is gated by a fn::route::allow() permission hook",
@@ -230,6 +235,21 @@ def main() -> int:
           "entity_tag stores tag_value with datetime/record scalar projections",
           {"table": entity_tag_def, "fields": sorted(entity_tag_fields)})
     type_ddl_def = table_definitions.get("type_ddl", "")
+    tag_type_fields = sql("(INFO FOR TABLE tag_type).fields;")[0] or {}
+    check({"status", "deprecated_at", "deprecated_by", "replaced_by"} <= set(tag_type_fields)
+          and "tag_type_migration" in table_definitions
+          and "CHANGEFEED" in table_definitions.get("tag_type_migration", "")
+          and "INCLUDE ORIGINAL" in table_definitions.get("tag_type_migration", ""),
+          "tag lifecycle schema preserves deprecation provenance and 90-day migration receipts",
+          {"fields": sorted(tag_type_fields), "migration": table_definitions.get("tag_type_migration")})
+    check("migrated_from" in entity_tag_fields and "migration" in entity_tag_fields,
+          "migrated entity tags retain source type and migration receipt links", entity_tag_fields)
+    flag_mapping = sql('RETURN fn::tag::migration_value((SELECT * FROM ONLY tag_type:core_capabilities_1), ["read", "write"], { write: "admin" });')[0]
+    variant_mapping = sql('RETURN fn::tag::migration_value((SELECT * FROM ONLY tag_type:core_release_1), { case: "stable", value: "2026.12" }, { stable: "lts" });')[0]
+    check(flag_mapping == ["read", "admin"]
+          and variant_mapping == {"case": "lts", "value": "2026.12"},
+          "migration mapping renames flags and variant cases without touching payloads",
+          {"flags": flag_mapping, "variant": variant_mapping})
     type_ddl_events = sql("(INFO FOR TABLE tag_type).events;")[0] or {}
     check("SCHEMAFULL" in type_ddl_def and "type_ddl_from_tag_type" in type_ddl_events,
           "native type requests use a queued table fed by an enum tag_type event",

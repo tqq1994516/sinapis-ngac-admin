@@ -1132,6 +1132,137 @@ def main() -> int:
     check(status == 400 and error_code(payload) == "unsupported_tag_primitive",
           "range<...> accepts exactly two numeric bounds", payload)
 
+    # ------------------------------------------------ tag type lifecycle
+    section("Tag type lifecycle: deprecate, preserve and migrate")
+
+    lifecycle_name = f"lifecycle_{run}"
+    lifecycle_v1 = f"tag_type:e2e_{lifecycle_name}_1"
+    lifecycle_v2 = f"tag_type:e2e_{lifecycle_name}_2"
+    lifecycle_key = f"e2e_lifecycle_{run}"
+    for version, cases in ((1, ["draft", "active", "retired"]), (2, ["draft", "live", "retired"])):
+        status, payload = api("POST", "/tags/types", {
+            "namespace": "e2e", "name": lifecycle_name, "version": version,
+            "kind": "enum", "definition": {"cases": cases},
+        }, superadmin)
+        check(status == 201 and data_of(payload).get("status") == "active",
+              f"register active lifecycle enum v{version}", payload)
+    lifecycle_alias = f"tag_type:e2e_{lifecycle_name}_alias_1"
+    status, payload = api("POST", "/tags/types", {
+        "namespace": "e2e", "name": f"{lifecycle_name}_alias", "version": 1,
+        "kind": "alias", "definition": {"type": lifecycle_v1},
+    }, superadmin)
+    check(status == 201, "register an active package that depends on lifecycle v1", payload)
+    status, payload = api("POST", "/tags/definitions", {
+        "key": lifecycle_key, "type": lifecycle_v1, "applies_to": ["resource"],
+        "default_value": "draft",
+    }, superadmin)
+    check(status == 201, "register a definition with a legacy-type default", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", lifecycle_key, "active")
+    check(status == 201 and data_of(payload).get("type_ref") == lifecycle_v1,
+          "write an old value before deprecation", payload)
+
+    type_path = lifecycle_v1.split(":", 1)[1]
+    status, payload = api("DELETE", f"/tags/types/{type_path}", token=superadmin)
+    check(status == 405 and error_code(payload) == "tag_type_delete_forbidden",
+          "physical type deletion is refused and points to deprecation", payload)
+    status, payload = api("POST", f"/tags/types/{type_path}/deprecate", {"reason": "tenant attempt"}, carol)
+    check(status == 403, "tenant admin cannot deprecate a global tag type", payload)
+    status, payload = api("POST", f"/tags/types/{type_path}/deprecate", {"reason": "has dependent"}, superadmin)
+    check(status == 409 and error_code(payload) == "tag_type_has_dependents",
+          "deprecation refuses to strand an active named-type dependent", payload)
+    alias_path = lifecycle_alias.split(":", 1)[1]
+    status, payload = api("POST", f"/tags/types/{alias_path}/deprecate", {"reason": "superseded"}, superadmin)
+    check(status == 200 and data_of(payload).get("type", {}).get("status") == "deprecated",
+          "dependent package can be deprecated without deleting its schema", payload)
+    status, payload = api("POST", f"/tags/types/{type_path}/deprecate", {
+        "reason": "active renamed to live", "replacement": lifecycle_v2,
+    }, superadmin)
+    check(status == 200 and data_of(payload).get("type", {}).get("replaced_by") == lifecycle_v2,
+          "deprecate v1 and declare active v2 as replacement", payload)
+
+    status, payload = api("POST", "/tags/definitions", {
+        "key": f"{lifecycle_key}_new", "type": lifecycle_v1, "applies_to": ["resource"],
+    }, superadmin)
+    check(status == 409 and error_code(payload) == "tag_type_deprecated",
+          "new definitions cannot bind a deprecated type", payload)
+    status, payload = api("POST", "/tags/types", {
+        "namespace": "e2e", "name": f"{lifecycle_name}_bad_alias", "version": 1,
+        "kind": "alias", "definition": {"type": lifecycle_v1},
+    }, superadmin)
+    check(status == 400 and error_code(payload) == "invalid_tag_schema",
+          "new named schemas cannot reference a deprecated type", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", lifecycle_key, "retired")
+    check(status == 409 and error_code(payload) == "tag_type_deprecated",
+          "ordinary writes cannot update an old value through a deprecated definition", payload)
+    status, payload = api("GET", "/tags/entity/resource/res_acme_handbook", token=alice)
+    old_tag = next((t for t in data_of(payload).get("tags", []) if t.get("key") == lifecycle_key), {})
+    check(status == 200 and old_tag.get("value") == "active" and old_tag.get("type_ref") == lifecycle_v1,
+          "deprecated type and old value remain readable without revalidation", payload)
+
+    status, payload = api("POST", f"/tags/types/{type_path}/migrate", {
+        "target": lifecycle_v2, "value_map": {"active": "live"},
+    }, carol)
+    check(status == 403, "tenant admin cannot execute a global tag type migration", payload)
+    status, payload = api("POST", f"/tags/types/{type_path}/migrate", {
+        "target": lifecycle_v2, "value_map": {"active": "live"}, "dry_run": True,
+    }, superadmin)
+    check(status == 200 and data_of(payload).get("ready") is True
+          and data_of(payload).get("values") == 1 and data_of(payload).get("changed") is False,
+          "dry-run validates the whole migration without changing data", payload)
+    status, payload = api("GET", "/tags/entity/resource/res_acme_handbook", token=alice)
+    old_tag = next((t for t in data_of(payload).get("tags", []) if t.get("key") == lifecycle_key), {})
+    check(old_tag.get("value") == "active" and old_tag.get("type_ref") == lifecycle_v1,
+          "dry-run leaves the legacy relation untouched", payload)
+    status, payload = api("POST", f"/tags/types/{type_path}/migrate", {
+        "target": lifecycle_v2, "value_map": {"active": "live"},
+    }, superadmin)
+    check(status == 200 and data_of(payload).get("changed") is True
+          and data_of(payload).get("migration", {}).get("status") == "completed",
+          "execute an all-or-nothing enum rename migration", payload)
+    status, payload = api("GET", "/tags/entity/resource/res_acme_handbook", token=alice)
+    migrated_tag = next((t for t in data_of(payload).get("tags", []) if t.get("key") == lifecycle_key), {})
+    check(status == 200 and migrated_tag.get("value") == "live"
+          and migrated_tag.get("type_ref") == lifecycle_v2
+          and migrated_tag.get("type_version") == 2
+          and migrated_tag.get("migrated_from") == lifecycle_v1,
+          "old relation now uses v2 and retains migration provenance", payload)
+    status, payload = api("GET", "/tags/definitions", token=superadmin)
+    migrated_def = next((d for d in data_of(payload).get("definitions", []) if d.get("key") == lifecycle_key), {})
+    check(migrated_def.get("type_ref") == lifecycle_v2 and migrated_def.get("default_value") == "draft",
+          "migration atomically rebinds the shared definition and preserves its valid default", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", lifecycle_key, "live")
+    check(status == 200 and data_of(payload).get("value") == "live",
+          "ordinary writes reopen after the definition migrates", payload)
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", lifecycle_key, "active")
+    check(status == 400 and failure_detail(payload).get("code") == "invalid_enum_case",
+          "the retired enum spelling is rejected after migration", payload)
+    status, payload = api("GET", f"/tags/types/{type_path}/migrate", token=superadmin)
+    check(status == 200 and data_of(payload).get("count") == 1
+          and data_of(payload).get("migrations", [])[0].get("status") == "completed",
+          "migration receipt is queryable for audit", payload)
+
+    # Incompatible targets fail before any old row or definition is changed.
+    incompatible_name = f"incompatible_{run}"
+    incompatible_v1 = f"tag_type:e2e_{incompatible_name}_1"
+    incompatible_v2 = f"tag_type:e2e_{incompatible_name}_2"
+    for version, cases in ((1, ["old"]), (2, ["new"])):
+        api("POST", "/tags/types", {
+            "namespace": "e2e", "name": incompatible_name, "version": version,
+            "kind": "enum", "definition": {"cases": cases},
+        }, superadmin)
+    incompatible_key = f"e2e_incompatible_{run}"
+    api("POST", "/tags/definitions", {"key": incompatible_key, "type": incompatible_v1, "applies_to": ["resource"]}, superadmin)
+    put_tag(carol, "resource", "res_acme_handbook", incompatible_key, "old")
+    incompatible_path = incompatible_v1.split(":", 1)[1]
+    api("POST", f"/tags/types/{incompatible_path}/deprecate", {"replacement": incompatible_v2}, superadmin)
+    status, payload = api("POST", f"/tags/types/{incompatible_path}/migrate", {"target": incompatible_v2}, superadmin)
+    check(status == 422 and error_code(payload) == "tag_migration_validation_failed",
+          "an incompatible target aborts migration with actionable errors", payload)
+    status, payload = api("GET", "/tags/entity/resource/res_acme_handbook", token=alice)
+    incompatible_tag = next((t for t in data_of(payload).get("tags", []) if t.get("key") == incompatible_key), {})
+    check(incompatible_tag.get("value") == "old" and incompatible_tag.get("type_ref") == incompatible_v1,
+          "failed migration leaves every legacy value unchanged", payload)
+
     # --------------------------------------- DEFINE TYPE requests are typed specs
     section("Native type (DEFINE TYPE) requests carry structured specs")
 

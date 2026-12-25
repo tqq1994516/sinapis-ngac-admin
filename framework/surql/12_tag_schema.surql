@@ -25,6 +25,13 @@ DEFINE FIELD IF NOT EXISTS ref ON tag_type TYPE string;
 DEFINE FIELD IF NOT EXISTS kind ON tag_type TYPE string
   ASSERT $value IN ["record", "variant", "enum", "flags", "union", "list", "option", "tuple", "map", "alias"];
 DEFINE FIELD IF NOT EXISTS definition ON tag_type TYPE object FLEXIBLE;
+-- Types are immutable but not disposable. Deprecation only closes new writes;
+-- the row and any native DEFINE TYPE remain available for old values/history.
+DEFINE FIELD IF NOT EXISTS status ON tag_type TYPE "active" | "deprecated" DEFAULT "active";
+DEFINE FIELD IF NOT EXISTS deprecated_at ON tag_type TYPE option<datetime> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS deprecated_by ON tag_type TYPE option<record<app_user>> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS deprecation_note ON tag_type TYPE string DEFAULT "";
+DEFINE FIELD IF NOT EXISTS replaced_by ON tag_type TYPE option<record<tag_type>> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS created_at ON tag_type TYPE datetime DEFAULT time::now();
 DEFINE FIELD IF NOT EXISTS created_by ON tag_type TYPE option<record<app_user>> DEFAULT NONE;
 DEFINE INDEX IF NOT EXISTS tag_type_ref_unique ON tag_type FIELDS ref UNIQUE;
@@ -89,6 +96,28 @@ DEFINE INDEX IF NOT EXISTS entity_tag_value_bool ON entity_tag FIELDS key, value
 DEFINE INDEX IF NOT EXISTS entity_tag_value_time ON entity_tag FIELDS key, value_time;
 DEFINE INDEX IF NOT EXISTS entity_tag_value_ref ON entity_tag FIELDS key, value_ref;
 DEFINE INDEX IF NOT EXISTS entity_tag_variant_case ON entity_tag FIELDS key, variant_case;
+-- A migrated relation keeps its identity and original created_at. These fields
+-- link it to the lifecycle audit without discarding the pre-migration value.
+DEFINE FIELD IF NOT EXISTS migrated_from ON entity_tag TYPE option<record<tag_type>> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS migrated_at ON entity_tag TYPE option<datetime> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS migrated_by ON entity_tag TYPE option<record<app_user>> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS migration ON entity_tag TYPE option<record<tag_type_migration>> DEFAULT NONE;
+
+-- All-or-nothing lifecycle migration receipt. dry_run plans are returned by the
+-- API but are not persisted; an executed migration gets one stable record id.
+DEFINE TABLE IF NOT EXISTS tag_type_migration SCHEMAFULL CHANGEFEED 90d INCLUDE ORIGINAL;
+DEFINE FIELD IF NOT EXISTS source ON tag_type_migration TYPE record<tag_type>;
+DEFINE FIELD IF NOT EXISTS target ON tag_type_migration TYPE record<tag_type>;
+DEFINE FIELD IF NOT EXISTS status ON tag_type_migration TYPE "completed" | "failed";
+DEFINE FIELD IF NOT EXISTS definitions ON tag_type_migration TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS values ON tag_type_migration TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS interfaces ON tag_type_migration TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS value_map ON tag_type_migration TYPE object FLEXIBLE DEFAULT {};
+DEFINE FIELD IF NOT EXISTS errors ON tag_type_migration TYPE array<any> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS created_at ON tag_type_migration TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS completed_at ON tag_type_migration TYPE option<datetime> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS created_by ON tag_type_migration TYPE option<record<app_user>> DEFAULT NONE;
+DEFINE INDEX IF NOT EXISTS tag_type_migration_source ON tag_type_migration FIELDS source, created_at;
 
 DEFINE TABLE IF NOT EXISTS entity_interface TYPE RELATION OUT tag_interface ENFORCED SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS created_at ON entity_interface TYPE datetime DEFAULT time::now();

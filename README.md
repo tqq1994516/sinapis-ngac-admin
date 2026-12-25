@@ -28,7 +28,8 @@
 │   ├── 45_api_services_tags.surql  # 标签注册、写入、接口与 selector API
 │   ├── 46_graphql_readonly.surql   # GraphQL 只读视图与 $auth 派生上下文
 │   ├── 47_type_ddl.surql          # 原生类型（DEFINE TYPE）请求队列
-│   ├── 50_api_routes.surql         # 35 条 DEFINE API 路由（方法级 PERMISSIONS 钩子）
+│   ├── 48_tag_lifecycle.surql     # Tag 类型废弃、全量预检、迁移与审计
+│   ├── 50_api_routes.surql         # 38 条 DEFINE API 路由（方法级 PERMISSIONS 钩子）
 │   └── 51_api_policy_routes.surql  # /auth/routes 清单 + /admin/routes|scopes|fields 配置
 ├── example/seed/                   # 样例组织、策略、资源与 40_typed_tags.surql
 ├── scripts/
@@ -218,7 +219,7 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 - 4.0.0 的 `FUNCTIONS INCLUDE` 不会把 `fn::*` 投影成字段（仅有函数时 Schema 生成直接失败），因此只读能力用视图表达，而不是函数白名单。
 - 行级谓词按行求值，每行都会重建一次上下文；大结果集请配合 `where` / `limit` / 游标分页使用。
 
-## API 概览（35 条 `DEFINE API` 路由）
+## API 概览（38 条 `DEFINE API` 路由）
 
 除 `GET /health` 外，以下路由都要求原生 Bearer JWT；每个方法都带 `PERMISSIONS WHERE fn::route::allow('<key>')` 钩子，先在路由层裁决，再进 middleware 与服务函数。
 
@@ -243,6 +244,9 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 | `GET /search?q=&tenant=&limit=` | 资源标题/正文的 BM25 全文检索，结果按 NGAC 读权限过滤 |
 | `GET /history/:table/:id[?at=RFC3339]` | 资源、节点或策略边的时间线与版本快照 |
 | `GET /tags/types`、`POST /tags/types` | 命名类型列表 / 平台注册 |
+| `GET /tags/types/:id`、`DELETE /tags/types/:id` | 类型与使用量查询 / 始终返回 405，禁止物理删除 |
+| `POST /tags/types/:id/deprecate` | 废弃类型并可选登记 replacement；老数据仍可读，新写入关闭 |
+| `GET /tags/types/:id/migrate`、`POST /tags/types/:id/migrate` | 迁移审计列表 / dry-run 或执行全量预检迁移 |
 | `GET /tags/definitions`、`POST /tags/definitions` | 标签定义列表 / 平台注册 |
 | `GET /tags/interfaces`、`POST /tags/interfaces` | 标签接口列表 / 平台注册 |
 | `GET /tags/entity/:table/:id` | 读取实体的标签值和已附加接口 |
@@ -260,8 +264,8 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 ## 测试与 CI
 
 - `python scripts/import_surql.py [--reset]`：按 schema → tag schema/events → NGAC/tag core → auth → services → routes → seed 顺序导入，每条都是可重复执行的当前状态。
-- `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生认证边界和标签类型/值，断言 35 条路由且**每条方法都被 `fn::route::allow()` 钩住**，并对 6 条热点权限查询断言命中声明索引（不得退化为 `TableScan`）。
-- `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照、标签递归校验、日期/引用标量、默认值、接口、selector、原生类型请求队列和权限隔离，以及**三层策略的库内执裁**（清单因用户而异、`mode=ngac` 走图、匿名 401 而非 403、成员 403、路由开关即时生效、字段掩码/隐藏随角色变化、写守卫返回 `field_forbidden`、行范围策略切换）。
+- `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生认证边界和标签类型/值，断言 38 条路由且**每条方法都被 `fn::route::allow()` 钩住**，并对 6 条热点权限查询断言命中声明索引（不得退化为 `TableScan`）。
+- `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照、标签递归校验、日期/引用标量、默认值、接口、selector、**类型废弃/老数据兼容/dry-run/全量迁移/失败中止与迁移审计**、原生类型请求队列和权限隔离，以及**三层策略的库内执裁**（清单因用户而异、`mode=ngac` 走图、匿名 401 而非 403、成员 403、路由开关即时生效、字段掩码/隐藏随角色变化、写守卫返回 `field_forbidden`、行范围策略切换）。
 - `python scripts/validate_types.py`：校验队列与类型注册表一致（无滞留 approved、applied 都有对应类型、每条 applied 记录了自己执行的 `DEFINE TYPE OVERWRITE ...` 语句、`applied_via` 标明是 `AUTHENTICATE` 钩子落库、手工请求都带 spec 且执行的语句就是渲染结果、库内 spec 渲染与 applier 函数齐全、access 的 `AUTHENTICATE` 钩子在位、`tag_value`/`tag_kind` 覆盖新标量）。`DEFINE TYPE` 全程无需 root 脚本：批准后下一次认证（signin 或任意已签发 token 的成功请求）即由钩子落库。
 - `python scripts/validate_changes.py`：校验 7 张审计表的 `CHANGEFEED 90d INCLUDE ORIGINAL`、样例写入确实进入变更流，并用一次性探针表验证「更新记录旧值 JSON Patch、删除保留整行」语义。
 - `python scripts/show_changes.py --table resource --limit 20`：运维侧读取原生变更流（versionstamp / 动作 / 变更路径），支持 `--since <versionstamp|RFC3339>` 与 `--record`。
