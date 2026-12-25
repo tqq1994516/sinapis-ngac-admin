@@ -92,12 +92,7 @@ jobs:
       - name: Assert native change feeds capture before-images
         run: python scripts/validate_changes.py
 
-      - name: Apply approved native types as root
-        run: |
-          python scripts/apply_types.py --dry-run
-          python scripts/apply_types.py
-
-      - name: Assert the approved native type is usable
+      - name: Assert approved native types were materialized by the AUTHENTICATE hook
         run: python scripts/validate_types.py
 
       - name: Install frontend dependencies

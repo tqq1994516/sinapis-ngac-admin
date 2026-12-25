@@ -114,7 +114,7 @@ python scripts/e2e_test.py
 | 加固预设（默认） | `--deny-arbitrary-query record,guest --allow-eval-query '*'` | 可用 | 403 `The HTTP route 'graphql' is forbidden` |
 | 只读查询预设 | `--deny-arbitrary-query guest` | 可用 | 可用，且只返回 NGAC 允许的行 |
 
-`--allow-eval-query '*'` 是原生类型（`DEFINE TYPE`）在库内落地的唯一前提：`eval::surql` 默认对所有人关闭（连 root 也不行），开启后仍按调用者身份判权，record 会话依旧 `IAM error`。唯一的提权执行点是 `app_user` access 的 `AUTHENTICATE` 子句（不在调用者上下文里求值），它每个带 token 的请求都会跑一次 `fn::ddl::auto_apply()`，把已批准的 `tag_type` 行自动落成真类型——所以自动通道不需要 root。
+`--allow-eval-query '*'` 是原生类型（`DEFINE TYPE`）在库内落地的唯一前提：`eval::surql` 默认对所有人关闭（连 root 也不行），开启后仍按调用者身份判权，record 会话依旧 `IAM error`。唯一的提权执行点是 `app_user` access 的 `AUTHENTICATE` 子句（不在调用者上下文里求值），它在每个带 token 的成功请求、每次 signin 和每次 refresh 续期都会跑一次 `fn::ddl::auto_apply()`，把已批准的请求自动落成真类型——`manual` 与 `tag_type` 两条来源共用这一条通道，全程不需要 root 脚本。请求体是结构化 spec（不是 SurrealQL 文本），渲染结果确定可解析，因此不会出现"坏 DDL 锁死登录"。
 
 SurrealDB 4.0 把 `/graphql` 归入 record 用户的可执行查询能力，因此**能否用 GraphQL 由启动参数决定，而不是由 Schema 决定**。加固预设保留"客户端只能通过 Custom API 交互"的边界；需要 GraphQL 时改启动参数即可，表的 `PERMISSIONS NONE` 仍然拦住直接读表。
 
@@ -254,7 +254,7 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 | `GET /admin/tenants`、`POST /admin/tenants` | 租户列表 / 创建 |
 | `POST /admin/users` | 创建应用用户并分配 UA |
 | `GET /admin/types/requests[?status=]` | 原生类型请求列表（超管全量，租户/集团管理员仅本作用域） |
-| `POST /admin/types/requests` | 提交 `DEFINE TYPE` 请求（超管、租户管理员、集团管理员） |
+| `POST /admin/types/requests` | 提交 `DEFINE TYPE` 请求：body 为**结构化 spec**（`scalar`/`enum`/`record`/`array`/`option`/`set`/`union`/`object`，最多 8 层），由库内 `fn::ddl::render_spec()` 渲染，不再接受自由文本 SurrealQL（超管、租户管理员、集团管理员） |
 | `POST /admin/types/requests/:id/approve`、`.../reject` | 批准 / 驳回（仅平台超管） |
 
 ## 测试与 CI
@@ -262,8 +262,7 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 - `python scripts/import_surql.py [--reset]`：按 schema → tag schema/events → NGAC/tag core → auth → services → routes → seed 顺序导入，每条都是可重复执行的当前状态。
 - `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生认证边界和标签类型/值，断言 35 条路由且**每条方法都被 `fn::route::allow()` 钩住**，并对 6 条热点权限查询断言命中声明索引（不得退化为 `TableScan`）。
 - `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照、标签递归校验、日期/引用标量、默认值、接口、selector、原生类型请求队列和权限隔离，以及**三层策略的库内执裁**（清单因用户而异、`mode=ngac` 走图、匿名 401 而非 403、成员 403、路由开关即时生效、字段掩码/隐藏随角色变化、写守卫返回 `field_forbidden`、行范围策略切换）。
-- `python scripts/apply_types.py [--dry-run] [--batch]`：用 **root 会话**触发库内 applier，把已批准的 `manual` `DEFINE TYPE` 请求落库——语句由 `fn::ddl::render()` 生成、由 `eval::surql()` 在库内执行，脚本只负责逐行驱动；record 用户调不动（`IAM error`）。`tag_type` 自动登记的枚举请求不依赖这一步，由 `AUTHENTICATE` 钩子自动落库。
-- `python scripts/validate_types.py`：校验队列与类型注册表一致（无滞留 approved、applied 都有对应类型、每条 applied 记录了自己执行的 `DEFINE TYPE OVERWRITE ...` 语句、库内 applier 函数齐全、access 的 `AUTHENTICATE` 钩子在位且自动落库的只有机器生成的顺序枚举、`tag_value`/`tag_kind` 覆盖新标量）。
+- `python scripts/validate_types.py`：校验队列与类型注册表一致（无滞留 approved、applied 都有对应类型、每条 applied 记录了自己执行的 `DEFINE TYPE OVERWRITE ...` 语句、`applied_via` 标明是 `AUTHENTICATE` 钩子落库、手工请求都带 spec 且执行的语句就是渲染结果、库内 spec 渲染与 applier 函数齐全、access 的 `AUTHENTICATE` 钩子在位、`tag_value`/`tag_kind` 覆盖新标量）。`DEFINE TYPE` 全程无需 root 脚本：批准后下一次认证（signin 或任意已签发 token 的成功请求）即由钩子落库。
 - `python scripts/validate_changes.py`：校验 7 张审计表的 `CHANGEFEED 90d INCLUDE ORIGINAL`、样例写入确实进入变更流，并用一次性探针表验证「更新记录旧值 JSON Patch、删除保留整行」语义。
 - `python scripts/show_changes.py --table resource --limit 20`：运维侧读取原生变更流（versionstamp / 动作 / 变更路径），支持 `--since <versionstamp|RFC3339>` 与 `--record`。
 - `python scripts/graphql_test.py`：校验 GraphQL Schema 只有只读视图与 `signIn`/`signUp`、行级可见性与 Custom API 一致、filter/aggregate/游标分页可用；在加固预设下自动记为 SKIP。默认请求 `http://127.0.0.1:18000`，验证只读预设时用 `SURREAL_URL=http://127.0.0.1:18002 python scripts/graphql_test.py`。

@@ -404,8 +404,10 @@ DEFINE API OVERWRITE '/admin/users'
 -- ---------------------------------------------------------------------------
 -- Administration (native type / DEFINE TYPE request queue)
 -- Filing is open to platform, tenant and group administrators; only the platform
--- administrator may approve. DDL itself runs in scripts/apply_types.py with root
--- credentials, because a RECORD session cannot execute DEFINE TYPE.
+-- administrator may approve. Requests carry a structured spec (never SurrealQL
+-- text) and DDL runs in-database from the RECORD access AUTHENTICATE clause
+-- (fn::ddl::auto_apply), because a RECORD session cannot execute DEFINE TYPE.
+-- No root script or external process takes part.
 -- ---------------------------------------------------------------------------
 DEFINE API OVERWRITE '/admin/types/requests'
   FOR any

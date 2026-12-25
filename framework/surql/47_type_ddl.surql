@@ -1,55 +1,54 @@
 -- framework/surql/47_type_ddl.surql
--- Native-type (DEFINE TYPE) request queue.
+-- Native-type (DEFINE TYPE) requests, materialized at runtime with no root step.
 --
--- Why a queue and not a direct call: SurrealDB runs DDL at the session's auth
--- level. A RECORD access user cannot execute DEFINE TYPE from a Custom API body,
--- from inside a DEFINE FUNCTION body, or from an EVENT body -- all three fail
--- with "IAM error: Not enough permissions to perform this action" (verified on
--- 4.0.0). DEFINE TYPE is only executable by root / namespace / database owners
--- and editors.
+-- Why a queue at all: SurrealDB runs DDL at the session's auth level. A RECORD
+-- access user cannot execute DEFINE TYPE from a Custom API body, from inside a
+-- DEFINE FUNCTION body, or from an EVENT body -- all three fail (verified on
+-- 4.0.0: "Function 'eval::surql' is not allowed to be executed" for a record
+-- caller, IAM errors for a plain DEFINE). DEFINE TYPE is only executable by
+-- root / namespace / database owners and editors.
 --
--- So runtime type materialization is split in three steps:
---   1) tenant or group administrators file a request (this file, data only),
---   2) the platform superadmin approves or rejects it (this file),
---   3) the materialization runs:
---      a) automatically, from the RECORD access AUTHENTICATE clause. AUTHENTICATE
---         is evaluated with system privileges on every authenticated request, so
---         fn::ddl::auto_apply() below can run eval::surql() without any root
---         session (verified on 4.0.0, including under
---         "--deny-arbitrary-query record,guest"). It only ever applies
---         source = "tag_type" rows, whose body is machine-built as 'a' | 'b' from
---         enum cases that are already constrained to ^[A-Za-z_][A-Za-z0-9_]{0,63}$
---         (25_tag_core.surql), so the generated statement cannot be malformed;
---      b) manually, for source = "manual" rows: a root session calls
---         fn::ddl::apply() / fn::ddl::apply_one(), which renders
---         "DEFINE TYPE OVERWRITE <name> AS <body>" from the approved row and
---         executes it with eval::surql(). No templating happens outside the
---         database: the server only needs "--allow-eval-query '*'" so that
---         eval::surql is permitted at all (it is denied to everyone by default,
---         root included).
+-- The one place that runs with system privileges is the RECORD access
+-- AUTHENTICATE clause: it is evaluated by the server, not in the caller's
+-- context, on every signin and every refresh grant (verified on 4.0.0, with
+-- "--deny-arbitrary-query record,guest" in force). So type materialization is:
+--   1) tenant, group or platform administrators file a request (data only),
+--   2) the platform superadmin approves or rejects it (data only),
+--   3) fn::ddl::auto_apply(), called from AUTHENTICATE, renders and executes
+--      the approved requests. No root session, no script, no out-of-database
+--      templating is involved.
 --
--- eval::surql() runs the string with the *caller's* privileges, so the manual
--- path stays root-only: a RECORD session calling fn::ddl::apply() directly gets
--- "IAM error: Not enough permissions to perform this action" (verified on 4.0.0),
--- and under the hardened preset it is already stopped one layer earlier because
--- "--deny-arbitrary-query record,guest" also gates eval::surql. AUTHENTICATE is
--- the exception because it is not evaluated in the caller's context.
+-- Why requests carry a structured spec instead of free-text SurrealQL:
+-- a body that reaches eval::surql() and fails to parse aborts the statement,
+-- and inside AUTHENTICATE that surfaces as "There was a problem with
+-- authentication" (401) on every subsequent authentication -- a fail-closed
+-- lockout (verified on 4.0.0, twice). Free text can never be proven parseable.
+-- A spec, by contrast, is rendered by fn::ddl::render_spec() from a closed set
+-- of shapes (scalar / enum / record / array / option / set / union / object),
+-- with every identifier and case checked against a regex, so the generated
+-- statement is structurally guaranteed to parse. Anything that does not fit the
+-- closed set is refused at request time with a 400, not at apply time.
 --
--- Availability note: a body that reaches eval::surql() and fails to parse aborts
--- the statement, and inside AUTHENTICATE that surfaces as
--- "There was a problem with authentication" (401) on *every* authenticated
--- request -- a fail-closed lockout, never a privilege bypass. auto_apply() only
--- admits machine-built bodies plus a strict shape regex to keep that impossible;
--- if a hand-inserted row ever locks the deployment out, a root session can
--- always recover with UPDATE type_ddl:<id> SET status = "rejected".
+-- eval::surql() runs the string with the *caller's* privileges, so the root
+-- path stays root-only: a RECORD session calling fn::ddl::apply_one() directly
+-- gets "IAM error: Not enough permissions to perform this action" (verified).
+-- fn::ddl::apply_one() / fn::ddl::apply() remain as an operator escape hatch
+-- but are no longer part of any normal flow.
 --
--- The EVENT below auto-files a request for every newly registered enum tag type,
--- which is the only part of "trigger delegation" that can actually run.
+-- The EVENT below auto-files a request for every newly registered enum tag type.
+-- That is the one part of "trigger delegation" that can actually run: the trigger
+-- writes data, and AUTHENTICATE does the DDL.
 
 DEFINE TABLE IF NOT EXISTS type_ddl SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS name ON type_ddl TYPE string
   ASSERT string::matches($value, /^[a-z][a-z0-9_]{1,63}$/);
-DEFINE FIELD IF NOT EXISTS body ON type_ddl TYPE string;
+-- body is derived, never supplied: fn::ddl::render_spec() writes it, and it is
+-- what the applier executes (audit trail: applied_definition keeps a copy).
+DEFINE FIELD IF NOT EXISTS body ON type_ddl TYPE string DEFAULT "";
+-- spec is the only accepted input for a manual request. FLEXIBLE is required:
+-- the nested spec tree is validated by fn::ddl::spec_error() rather than by the
+-- schema, so the stored object must be allowed to carry arbitrary paths.
+DEFINE FIELD IF NOT EXISTS spec ON type_ddl TYPE option<object> FLEXIBLE DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS status ON type_ddl TYPE "pending" | "approved" | "rejected" | "applied" | "failed" DEFAULT "pending";
 DEFINE FIELD IF NOT EXISTS source ON type_ddl TYPE "tag_type" | "manual" DEFAULT "manual";
 DEFINE FIELD IF NOT EXISTS tag_type ON type_ddl TYPE option<record<tag_type>> DEFAULT NONE;
@@ -57,6 +56,7 @@ DEFINE FIELD IF NOT EXISTS reason ON type_ddl TYPE string DEFAULT "";
 DEFINE FIELD IF NOT EXISTS decision_note ON type_ddl TYPE string DEFAULT "";
 DEFINE FIELD IF NOT EXISTS error ON type_ddl TYPE string DEFAULT "";
 DEFINE FIELD IF NOT EXISTS applied_definition ON type_ddl TYPE option<string> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS applied_via ON type_ddl TYPE option<"authenticate" | "root"> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS requested_by ON type_ddl TYPE option<record<app_user>> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS requested_tenant ON type_ddl TYPE option<record<tenant>> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS requested_group ON type_ddl TYPE option<record<group>> DEFAULT NONE;
@@ -98,6 +98,175 @@ DEFINE FUNCTION OVERWRITE fn::ddl::visible($ctx: object, $row: object) -> bool {
 };
 
 -- ---------------------------------------------------------------------------
+-- Spec vocabulary: the closed set of shapes a request may describe
+-- ---------------------------------------------------------------------------
+--   { kind: "scalar",  name: "string" }                 string | int | float | ...
+--   { kind: "enum",    cases: ["draft", "live"] }        'draft' | 'live'
+--   { kind: "record",  table: "resource" }               record<resource>
+--   { kind: "array",   item: <spec> }                    array<T>
+--   { kind: "option",  item: <spec> }                    option<T>
+--   { kind: "set",     item: <spec> }                    set<T>
+--   { kind: "union",   items: [<spec>, <spec>] }          T | U | V
+--   { kind: "object",  fields: { a: <spec>, b: <spec> } }  { a: T, b: U }
+-- Nothing else is accepted, and nothing in a spec is copied verbatim: names,
+-- tables and cases must match an identifier regex before they are rendered.
+
+DEFINE FUNCTION OVERWRITE fn::ddl::scalars() -> array {
+  RETURN ["string", "int", "float", "bool", "datetime", "duration", "decimal", "bytes", "uuid", "number", "object", "any", "geometry", "set", "range", "file", "regex", "literal"];
+};
+
+-- Returns the first problem found in a spec, or NONE when it renders safely.
+DEFINE FUNCTION OVERWRITE fn::ddl::spec_error($spec: any, $depth: int) -> option<string> {
+  IF $depth > 8 {
+    RETURN "spec_too_deep";
+  };
+  IF !type::is_object($spec) {
+    RETURN "spec_not_object";
+  };
+  LET $kind = $spec.kind;
+  IF $kind = "scalar" {
+    IF !type::is_string($spec.name) OR !($spec.name IN fn::ddl::scalars()) {
+      RETURN "spec_unknown_scalar";
+    };
+    RETURN NONE;
+  };
+  IF $kind = "enum" {
+    IF !type::is_array($spec.cases) {
+      RETURN "spec_bad_enum";
+    };
+    IF array::len($spec.cases) = 0 OR array::len($spec.cases) > 64 {
+      RETURN "spec_bad_enum";
+    };
+    LET $bad = array::filter($spec.cases, |$c| !type::is_string($c) OR !string::matches($c, /^[A-Za-z_][A-Za-z0-9_]{0,63}$/));
+    IF array::len($bad) > 0 {
+      RETURN "spec_bad_enum_case";
+    };
+    RETURN NONE;
+  };
+  IF $kind = "record" {
+    IF !type::is_string($spec.table) OR !string::matches($spec.table, /^[a-z][a-z0-9_]{0,63}$/) {
+      RETURN "spec_bad_table";
+    };
+    RETURN NONE;
+  };
+  IF $kind IN ["array", "option", "set"] {
+    IF !type::is_object($spec.item) {
+      RETURN "spec_missing_item";
+    };
+    RETURN fn::ddl::spec_error($spec.item, $depth + 1);
+  };
+  IF $kind = "union" {
+    IF !type::is_array($spec.items) OR array::len($spec.items) < 2 OR array::len($spec.items) > 16 {
+      RETURN "spec_bad_union";
+    };
+    LET $errs = array::filter(array::map($spec.items, |$i| fn::ddl::spec_error($i, $depth + 1)), |$e| $e != NONE);
+    RETURN IF array::len($errs) = 0 { NONE } ELSE { array::first($errs) };
+  };
+  IF $kind = "object" {
+    IF !type::is_object($spec.fields) {
+      RETURN "spec_bad_fields";
+    };
+    LET $keys = object::keys($spec.fields);
+    IF array::len($keys) = 0 OR array::len($keys) > 32 {
+      RETURN "spec_bad_fields";
+    };
+    LET $badkeys = array::filter($keys, |$k| !string::matches($k, /^[a-z][a-z0-9_]{0,63}$/));
+    IF array::len($badkeys) > 0 {
+      RETURN "spec_bad_field_name";
+    };
+    LET $errs = array::filter(array::map($keys, |$k| fn::ddl::spec_error($spec.fields[$k], $depth + 1)), |$e| $e != NONE);
+    RETURN IF array::len($errs) = 0 { NONE } ELSE { array::first($errs) };
+  };
+  RETURN "spec_unknown_kind";
+};
+
+-- Deterministic renderer: the same spec always produces the same expression.
+-- Only validated identifiers, cases and scalar names reach the output.
+DEFINE FUNCTION OVERWRITE fn::ddl::render_spec($spec: object, $depth: int) -> string {
+  LET $kind = $spec.kind;
+  IF $kind = "scalar" {
+    RETURN <string>$spec.name;
+  };
+  IF $kind = "enum" {
+    RETURN "'" + array::join($spec.cases, "' | '") + "'";
+  };
+  IF $kind = "record" {
+    RETURN "record<" + <string>$spec.table + ">";
+  };
+  IF $kind = "array" {
+    RETURN "array<" + fn::ddl::render_spec($spec.item, $depth + 1) + ">";
+  };
+  IF $kind = "option" {
+    RETURN "option<" + fn::ddl::render_spec($spec.item, $depth + 1) + ">";
+  };
+  IF $kind = "set" {
+    RETURN "set<" + fn::ddl::render_spec($spec.item, $depth + 1) + ">";
+  };
+  IF $kind = "union" {
+    RETURN array::join(array::map($spec.items, |$i| fn::ddl::render_spec($i, $depth + 1)), " | ");
+  };
+  IF $kind = "object" {
+    LET $parts = array::map(array::sort(object::keys($spec.fields)), |$k| $k + ": " + fn::ddl::render_spec($spec.fields[$k], $depth + 1));
+    RETURN "{ " + array::join($parts, ", ") + " }";
+  };
+  RETURN "";
+};
+
+-- Human-readable explanation for a spec error code (surfaced to the console).
+DEFINE FUNCTION OVERWRITE fn::ddl::spec_hint($code: string) -> string {
+  IF $code = "spec_too_deep" {
+    RETURN "Spec nesting is limited to 8 levels";
+  };
+  IF $code = "spec_not_object" {
+    RETURN "Every spec node must be an object with a kind field";
+  };
+  IF $code = "spec_unknown_kind" {
+    RETURN "kind must be one of scalar, enum, record, array, option, set, union, object";
+  };
+  IF $code = "spec_unknown_scalar" {
+    RETURN "scalar needs a name from the supported scalar list";
+  };
+  IF $code = "spec_bad_enum" {
+    RETURN "enum needs a cases array of 1 to 64 strings";
+  };
+  IF $code = "spec_bad_enum_case" {
+    RETURN "enum cases must match ^[A-Za-z_][A-Za-z0-9_]{0,63}$";
+  };
+  IF $code = "spec_bad_table" {
+    RETURN "record needs a table name matching ^[a-z][a-z0-9_]{0,63}$";
+  };
+  IF $code = "spec_missing_item" {
+    RETURN "array, option and set need an item spec";
+  };
+  IF $code = "spec_bad_union" {
+    RETURN "union needs between 2 and 16 item specs";
+  };
+  IF $code = "spec_bad_fields" {
+    RETURN "object needs 1 to 32 fields";
+  };
+  IF $code = "spec_bad_field_name" {
+    RETURN "object field names must match ^[a-z][a-z0-9_]{0,63}$";
+  };
+  RETURN "The type spec was rejected";
+};
+
+-- The single place that turns name + spec into an executable statement.
+DEFINE FUNCTION OVERWRITE fn::ddl::spec_statement($name: string, $spec: any) -> object {
+  IF fn::ddl::check($name, "scalar") != NONE {
+    RETURN { error: "invalid_type_name", body: "", statement: "" };
+  };
+  LET $problem = fn::ddl::spec_error($spec, 0);
+  IF $problem != NONE {
+    RETURN { error: $problem, body: "", statement: "" };
+  };
+  LET $body = fn::ddl::render_spec($spec, 0);
+  IF fn::ddl::check($name, $body) != NONE {
+    RETURN { error: "invalid_type_body", body: "", statement: "" };
+  };
+  RETURN { error: "", body: $body, statement: fn::ddl::render($name, $body) };
+};
+
+-- ---------------------------------------------------------------------------
 -- Request filing
 -- ---------------------------------------------------------------------------
 DEFINE FUNCTION OVERWRITE fn::ddl::request($ctx: object, $input: object) -> object {
@@ -109,16 +278,15 @@ DEFINE FUNCTION OVERWRITE fn::ddl::request($ctx: object, $input: object) -> obje
   IF !string::matches($name, /^[a-z][a-z0-9_]{1,63}$/) {
     RETURN fn::http::error(400, "invalid_type_name", "Type name must match ^[a-z][a-z0-9_]{1,63}$", {});
   };
-  IF $name IN ["string", "int", "float", "bool", "datetime", "duration", "record", "object", "array", "any", "none", "number", "decimal", "bytes", "uuid", "geometry", "set", "range", "file", "regex", "function", "literal", "option", "result", "references"] {
-    RETURN fn::http::error(400, "reserved_type_name", "Type name collides with a built-in SurrealDB type", { name: $name });
-  };
 
-  LET $body = IF type::is_string($input.body) { string::trim($input.body) } ELSE { "" };
-  -- The applier builds "DEFINE TYPE OVERWRITE <name> AS <body>;" and hands it to
-  -- eval::surql(). A semicolon would let a requester append a second statement, so
-  -- it is refused here and again by fn::ddl::check() right before execution.
-  IF fn::ddl::check($name, $body) != NONE {
-    RETURN fn::http::error(400, "invalid_type_body", "Type body must be a non-empty string of at most 4000 characters without semicolons or control characters", {});
+  LET $spec = IF type::is_object($input.spec) { $input.spec } ELSE { NONE };
+  IF $spec = NONE {
+    RETURN fn::http::error(400, "invalid_type_spec",
+      "A native type request needs a structured spec object: scalar, enum, record, array, option, set, union or object", {});
+  };
+  LET $built = fn::ddl::spec_statement($name, $spec);
+  IF $built.error != "" {
+    RETURN fn::http::error(400, $built.error, fn::ddl::spec_hint($built.error), {});
   };
 
   LET $pending = array::first(SELECT * FROM type_ddl WHERE name = $name AND status IN ["pending", "approved"] LIMIT 1);
@@ -127,19 +295,14 @@ DEFINE FUNCTION OVERWRITE fn::ddl::request($ctx: object, $input: object) -> obje
   };
 
   LET $reason = IF type::is_string($input.reason) { string::trim($input.reason) } ELSE { "" };
-  LET $source = IF $input.source = "tag_type" { "tag_type" } ELSE { "manual" };
-  LET $tag_type = IF type::is_string($input.tag_type) AND record::exists(type::record("tag_type", $input.tag_type)) {
-    type::record("tag_type", $input.tag_type)
-  } ELSE {
-    NONE
-  };
 
   LET $row = CREATE type_ddl SET
     name = $name,
-    body = $body,
+    spec = $spec,
+    body = $built.body,
     status = "pending",
-    source = $source,
-    tag_type = $tag_type,
+    source = "manual",
+    tag_type = NONE,
     reason = $reason,
     requested_by = $ctx.user_id,
     requested_tenant = $ctx.tenant_id,
@@ -191,7 +354,7 @@ DEFINE FUNCTION OVERWRITE fn::ddl::decide($ctx: object, $id: string, $decision: 
 -- ---------------------------------------------------------------------------
 -- Materialization: render + execute DEFINE TYPE inside the database
 -- ---------------------------------------------------------------------------
--- fn::ddl::check() is the single source of truth for what may reach eval::surql().
+-- fn::ddl::check() is the last gate before eval::surql(), for every path.
 DEFINE FUNCTION OVERWRITE fn::ddl::check($name: string, $body: string) -> option<string> {
   IF !string::matches($name, /^[a-z][a-z0-9_]{1,63}$/) {
     RETURN "invalid_type_name";
@@ -216,22 +379,45 @@ DEFINE FUNCTION OVERWRITE fn::ddl::normalize_id($id: string) -> record<type_ddl>
   RETURN type::record("type_ddl", string::replace($id, "type_ddl:", ""));
 };
 
--- Approved requests with the exact statement the applier will run.
+-- Ordered-enum bodies only: 'a' | 'b' | 'c'. This is exactly what the EVENT
+-- generates from enum cases, and it is a shape that can never fail to parse.
+DEFINE FUNCTION OVERWRITE fn::ddl::enum_body($body: string) -> bool {
+  RETURN string::matches($body, /^'[A-Za-z_][A-Za-z0-9_]{0,63}'( \| '[A-Za-z_][A-Za-z0-9_]{0,63}')*$/);
+};
+
+-- The statement a queued row would run, plus why it may not run. tag_type rows
+-- come from the EVENT (machine-built enum body, no spec); everything else must
+-- carry a spec, so a hand-inserted free-text row can only ever fail closed.
+DEFINE FUNCTION OVERWRITE fn::ddl::built_statement($row: object) -> object {
+  IF $row.source = "tag_type" {
+    IF fn::ddl::check($row.name, $row.body) != NONE OR !fn::ddl::enum_body($row.body) {
+      RETURN { error: "auto_apply_unsafe_body", body: $row.body, statement: "" };
+    };
+    RETURN { error: "", body: $row.body, statement: fn::ddl::render($row.name, $row.body) };
+  };
+  IF $row.spec = NONE {
+    RETURN { error: "auto_apply_missing_spec", body: $row.body, statement: "" };
+  };
+  RETURN fn::ddl::spec_statement($row.name, $row.spec);
+};
+
+-- Approved requests with the exact statement the applier would run.
 DEFINE FUNCTION OVERWRITE fn::ddl::pending($limit: any) -> array {
   LET $n = IF type::int($limit) = NONE { 20 } ELSE { type::int($limit) };
   LET $rows = SELECT * FROM type_ddl WHERE status = "approved" ORDER BY created_at ASC LIMIT $n;
   RETURN array::map($rows, |$r| {
     id: $r.id,
     name: $r.name,
+    source: $r.source,
+    spec: $r.spec,
     body: $r.body,
-    statement: fn::ddl::render($r.name, $r.body)
+    statement: fn::ddl::built_statement($r).statement,
+    error: fn::ddl::built_statement($r).error
   });
 };
 
--- Apply a single approved request. The whole body is one statement, so a bad
--- request cannot append a second statement; an eval::surql() failure aborts this
--- statement (nothing is written, the row stays "approved") and the caller reports
--- it through fn::ddl::mark_failed().
+-- Apply a single approved request. Root-only (documented escape hatch): a record
+-- session aborts with an IAM error before anything is written.
 DEFINE FUNCTION OVERWRITE fn::ddl::apply_one($id: string, $dry_run: bool) -> object {
   LET $rid = fn::ddl::normalize_id($id);
   LET $row = array::first(SELECT * FROM type_ddl WHERE id = $rid LIMIT 1);
@@ -242,33 +428,27 @@ DEFINE FUNCTION OVERWRITE fn::ddl::apply_one($id: string, $dry_run: bool) -> obj
     RETURN { id: $row.id, name: $row.name, status: $row.status, statement: "", error: "ddl_request_not_approved" };
   };
 
-  LET $problem = fn::ddl::check($row.name, $row.body);
-  IF $problem != NONE {
-    UPDATE $row.id SET status = "failed", error = $problem, updated_at = time::now();
-    RETURN { id: $row.id, name: $row.name, status: "failed", statement: "", error: $problem };
+  LET $built = fn::ddl::built_statement($row);
+  IF $built.error != "" {
+    UPDATE $row.id SET status = "failed", error = $built.error, updated_at = time::now();
+    RETURN { id: $row.id, name: $row.name, status: "failed", statement: "", error: $built.error };
   };
-
-  LET $statement = fn::ddl::render($row.name, $row.body);
   IF $dry_run {
-    RETURN { id: $row.id, name: $row.name, status: "dry-run", statement: $statement, error: "" };
+    RETURN { id: $row.id, name: $row.name, status: "dry-run", statement: $built.statement, error: "" };
   };
 
-  -- eval::surql() runs the string with the caller's privileges; a non-root caller
-  -- aborts here with "IAM error: Not enough permissions to perform this action".
-  -- Its return value is NONE inside a function body, so the audit trail records the
-  -- statement that was executed (validate_types.py then proves the type exists).
-  LET $applied = eval::surql($statement);
+  LET $applied = eval::surql($built.statement);
   UPDATE $row.id SET
     status = "applied",
     error = "",
     applied_at = time::now(),
     updated_at = time::now(),
-    applied_definition = $statement;
-  RETURN { id: $row.id, name: $row.name, status: "applied", statement: $statement, error: "" };
+    applied_via = "root",
+    applied_definition = $built.statement;
+  RETURN { id: $row.id, name: $row.name, status: "applied", statement: $built.statement, error: "" };
 };
 
--- Bookkeeping for a failure the caller observed (eval::surql() aborted the
--- statement, so the applier itself could not write it).
+-- Bookkeeping for a failure the caller observed.
 DEFINE FUNCTION OVERWRITE fn::ddl::mark_failed($id: string, $reason: string) -> object {
   LET $rid = fn::ddl::normalize_id($id);
   LET $row = array::first(SELECT * FROM type_ddl WHERE id = $rid LIMIT 1);
@@ -282,9 +462,7 @@ DEFINE FUNCTION OVERWRITE fn::ddl::mark_failed($id: string, $reason: string) -> 
   RETURN { id: $rid, status: "failed", updated: $updated.id };
 };
 
--- Drain approved requests in one call. All-or-nothing: one bad request aborts the
--- statement and nothing is applied, so use fn::ddl::apply_one() per row when you
--- want per-request isolation.
+-- Drain approved requests in one call (operator escape hatch).
 DEFINE FUNCTION OVERWRITE fn::ddl::apply($limit: any, $dry_run: bool) -> object {
   LET $batch = fn::ddl::pending($limit);
   LET $results = array::map($batch, |$r| fn::ddl::apply_one(<string>$r.id, $dry_run));
@@ -294,41 +472,37 @@ DEFINE FUNCTION OVERWRITE fn::ddl::apply($limit: any, $dry_run: bool) -> object 
 };
 
 -- ---------------------------------------------------------------------------
--- Automatic materialization: the AUTHENTICATE hook applies machine-built rows
+-- Automatic materialization: the AUTHENTICATE hook applies approved rows
 -- ---------------------------------------------------------------------------
--- Ordered-enum bodies only: 'a' | 'b' | 'c'. This is exactly what the EVENT
--- generates from enum cases, and it is a shape that can never fail to parse, so
--- the hook that runs it on every request cannot lock the deployment out.
-DEFINE FUNCTION OVERWRITE fn::ddl::enum_body($body: string) -> bool {
-  RETURN string::matches($body, /^'[A-Za-z_][A-Za-z0-9_]{0,63}'( \| '[A-Za-z_][A-Za-z0-9_]{0,63}')*$/);
-};
-
 -- Called from the app_user access AUTHENTICATE clause, i.e. with system
--- privileges, on every authenticated request. Applies at most two rows per
--- request (bounded cost), skips anything it cannot prove safe by marking it
--- failed instead of handing it to eval::surql(), and never touches manual rows.
+-- privileges, on every signin and every refresh grant. Applies at most two rows
+-- per authentication (bounded cost), and marks a row failed instead of handing
+-- anything unprovable to eval::surql(), so the hook can never lock the
+-- deployment out.
 DEFINE FUNCTION OVERWRITE fn::ddl::auto_apply() -> int {
   LET $rows = SELECT * FROM type_ddl
-    WHERE status = "approved" AND source = "tag_type"
+    WHERE status = "approved"
     ORDER BY created_at ASC LIMIT 2;
   IF array::len($rows) = 0 {
     RETURN 0;
   };
   LET $done = array::map($rows, |$r| {
-    IF fn::ddl::check($r.name, $r.body) != NONE OR !fn::ddl::enum_body($r.body) {
+    LET $built = fn::ddl::built_statement($r);
+    IF $built.error != "" {
       UPDATE $r.id SET
         status = "failed",
-        error = "auto_apply_unsafe_body",
+        error = $built.error,
         updated_at = time::now();
       RETURN 0;
     };
-    LET $statement = fn::ddl::render($r.name, $r.body);
+    LET $statement = $built.statement;
     LET $applied = eval::surql($statement);
     UPDATE $r.id SET
       status = "applied",
       error = "",
       applied_at = time::now(),
       updated_at = time::now(),
+      applied_via = "authenticate",
       applied_definition = $statement;
     RETURN 1;
   });

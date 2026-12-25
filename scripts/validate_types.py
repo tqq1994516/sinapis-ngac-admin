@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Assert the native-type (DEFINE TYPE) queue is consistent with the database.
 
-Run after scripts/apply_types.py:
+Run after scripts/e2e_test.py: materialization is done in-database by the
+AUTHENTICATE hook (fn::ddl::auto_apply), so an authenticated request is the only
+thing needed to drain the queue. No root script applies types any more.
 
     python scripts/validate_types.py
 
 Checks:
   1. every `applied` request has a matching named type in INFO FOR DB,
-  2. no request is stuck in `approved` (the applier drains them),
+  2. no request is stuck in `approved` (the hook drains them),
   3. `failed` requests carry an error message,
   4. tag_value / tag_kind named types exist and cover the tag scalars,
-  5. the in-database applier functions exist (fn::ddl::check/render/apply_one/apply),
-  6. every applied request recorded the statement it executed.
+  5. the in-database spec/DDL functions exist,
+  6. every applied request recorded the statement it executed, through the hook,
+  7. every non-tag_type request carries the structured spec it was rendered from.
 
 Environment overrides: SURREAL_URL, SURREAL_USER, SURREAL_PASS, SURREAL_NS, SURREAL_DB.
 """
@@ -76,7 +79,7 @@ def main() -> int:
     print(f"== native type queue consistency ({BASE} {NS}/{DB}) ==")
     types = sql("(INFO FOR DB).types;")[0] or {}
     functions = sql("object::keys((INFO FOR DB).functions);")[0] or []
-    rows = sql("SELECT name, status, error, applied_definition, source, body FROM type_ddl;")[0] or []
+    rows = sql("SELECT name, status, error, applied_definition, applied_via, source, body, spec FROM type_ddl;")[0] or []
 
     applied = [row for row in rows if row.get("status") == "applied"]
     approved = [row for row in rows if row.get("status") == "approved"]
@@ -91,9 +94,11 @@ def main() -> int:
           "no type name was applied twice", [row["name"] for row in applied])
 
     needed = ["ddl::check", "ddl::render", "ddl::apply_one", "ddl::apply", "ddl::mark_failed",
-              "ddl::auto_apply", "ddl::enum_body"]
+              "ddl::auto_apply", "ddl::enum_body", "ddl::built_statement",
+              "ddl::spec_error", "ddl::render_spec", "ddl::spec_statement", "ddl::spec_hint",
+              "ddl::scalars"]
     missing = [name for name in needed if name not in functions]
-    check(not missing, "the in-database DDL applier functions exist", missing)
+    check(not missing, "the in-database spec renderer and DDL applier functions exist", missing)
 
     accesses = sql("(INFO FOR DB).accesses;")[0] or {}
     access_def = str(accesses.get("app_user", ""))
@@ -115,6 +120,20 @@ def main() -> int:
             f"DEFINE TYPE OVERWRITE {row['name']} AS ")
     ]
     check(not drift, "every applied request records the statement it executed", drift)
+
+    manual_rows = [row for row in applied if row.get("source") == "manual"]
+    check(all(isinstance(row.get("spec"), dict) for row in manual_rows),
+          "every applied manual request carries the typed spec it was rendered from", manual_rows)
+    speculative = [
+        row["name"] for row in manual_rows
+        if str(row.get("applied_definition") or "")
+        != f"DEFINE TYPE OVERWRITE {row['name']} AS {row.get('body') or ''};"
+    ]
+    check(not speculative,
+          "the executed statement is exactly the rendered spec body", speculative)
+    via = {row.get("applied_via") for row in applied}
+    check(via <= {"authenticate", "root"} and "authenticate" in via,
+          "applied rows record that the AUTHENTICATE hook materialized them", sorted(str(v) for v in via))
 
     tag_value = str(types.get("tag_value", ""))
     tag_kind = str(types.get("tag_kind", ""))

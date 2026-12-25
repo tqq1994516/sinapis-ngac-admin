@@ -408,7 +408,7 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 | `POST /admin/tenants` | 平台超管创建租户及 bootstrap 节点（PC/UA all/UA admin/UA member/OA root + 初始边 + 超管 assoc） |
 | `POST /admin/users` | 平台超管 / 租户管理员 / 集团管理员在权限范围内创建应用用户，分配 UA（支持 `uas` 数组） |
 | `GET /admin/types/requests` | 原生类型请求列表：超管全量，租户/集团管理员仅本作用域，普通成员 403 |
-| `POST /admin/types/requests` | 提交 `DEFINE TYPE` 请求（名称与类型体白名单校验，重复 pending 返回 409） |
+| `POST /admin/types/requests` | 提交 `DEFINE TYPE` 请求：body 为结构化 spec（`scalar`/`enum`/`record`/`array`/`option`/`set`/`union`/`object`，≤8 层），由库内 `fn::ddl::render_spec()` 渲染；拒收自由文本，重复 pending 返回 409 |
 | `POST /admin/types/requests/:id/approve`、`.../reject` | 仅平台超管可决策，记录审批人与备注 |
 
 ### 8.2 统一响应与错误码
@@ -488,11 +488,20 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 
 因此队列的职责只有三件：
 
-1. **登记**：`POST /admin/types/requests`（平台超管、租户管理员、集团管理员）。`fn::ddl::check()` 是唯一的校验入口（类型名 `^[a-z][a-z0-9_]{1,63}$`、不占用内置类型名；类型体 ≤4000 字符、不含 `;` 和控制字符，避免追加第二条语句），同名 `pending/approved` 返回 409。
+1. **登记**：`POST /admin/types/requests`（平台超管、租户管理员、集团管理员）。请求体是**结构化 spec**，不是 SurrealQL 文本：
+
+   | spec 形态 | 请求片段 | 渲染出的类型表达式 |
+   | --- | --- | --- |
+   | `scalar` | `{kind:"scalar", name:"string"}` | `string` |
+   | `enum` | `{kind:"enum", cases:["low","high"]}` | `'low' \| 'high'` |
+   | `record` | `{kind:"record", table:"resource"}` | `record<resource>` |
+   | `array` / `option` / `set` | `{kind:"array", item:{…}}` | `array<T>` / `option<T>` / `set<T>` |
+   | `union` | `{kind:"union", items:[{…},{…}]}` | `T \| U` |
+   | `object` | `{kind:"object", fields:{code:{…}, stage:{…}}}` | `{ code: string, stage: 'low' \| 'high' }` |
+
+   `fn::ddl::spec_error()` 递归校验（嵌套 ≤ 8 层、标识符与枚举 case 必须匹配 `^[A-Za-z_][A-Za-z0-9_]{0,63}$`、object 字段 1–32 个且键名同规则、union 2–16 项、最多 64 个 case），`fn::ddl::render_spec()` 递归渲染（object 键按字典序，输出稳定可复现）。同名 `pending/approved` 返回 409。
 2. **审批**：`POST /admin/types/requests/:id/approve|reject`，只有 `platform_admin` 能调用；记录 `approved_by / approved_at / decision_note`。
-3. **落库**：**在数据库内部完成**，不再有外部模板拼接。两条通道：
-   - **自动**：`source = "tag_type"` 的请求由 `app_user` access 的 `AUTHENTICATE` 子句里的 `fn::ddl::auto_apply()` 落库——超管点下 approve 之后，**下一个带 token 的请求**就会把它变成真类型，全程没有 root 会话；
-   - **手动**：`source = "manual"` 的请求（自由书写类型体）仍由 root 触发 `fn::ddl::apply() / apply_one()`。
+3. **落库**：**只有一条通道**——`app_user` access 的 `AUTHENTICATE` 里调用 `fn::ddl::auto_apply()`，`manual` 与 `tag_type` 两类请求都由它落地（前者用 spec 重新渲染，后者用 `fn::ddl::enum_body()` 校验机器生成的枚举体）。超管点下 approve 之后，**下一次认证**（signin、refresh 换 token，或任意带 token 的成功请求）就把它变成真类型，全程没有 root 会话、没有外部脚本。`fn::ddl::apply_one() / apply()` 保留为 root 应急开关，日常流程不再需要。
 
 #### `AUTHENTICATE` 是库内的提权执行点（4.0.0 实测）
 
@@ -500,42 +509,51 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 | --- | --- |
 | record 会话直接调 `fn::ddl::apply_one()` | `IAM error`，类型未创建，请求仍为 `approved` |
 | `DEFINE API` 的 `THEN` / `DEFINE FUNCTION` 体 / `DEFINE EVENT` 里写 DDL | 同上（都按调用者身份执行） |
+| record 会话经 Custom API 执行 `eval::surql('DEFINE TYPE …')` | 500 `Function 'eval::surql' is not allowed to be executed`——能力闸门在身份判定之前就拦住了 |
 | `SIGNIN` 子句里调函数执行 DDL | 登录整体失败：`The record access signin query failed`——**不能**放这里 |
 | `AUTHENTICATE` 子句里调函数执行 DDL | **成功**：加固预设（`--deny-arbitrary-query record,guest`）下 record 请求 `/sql` 得到 `403 The HTTP route 'sql' is forbidden`，同一次请求的 `AUTHENTICATE` 仍然把类型建了出来 |
+| refresh grant 是否重跑 `AUTHENTICATE` | **重跑**：root 先 `REMOVE TYPE`，再用 refresh token 换 access，类型被重建——`WITH REFRESH` 的续期同样触发落库 |
+| `DEFINE EXTENSION` 能否当提权点 | **不行**：4.0.0 发行版在解析期就报 `Surrealism extensions are not enabled`，`--allow-all --lazy-surrealism` 也不放行（二进制编译期未带 surrealism 特性） |
 
 也就是说 `AUTHENTICATE` 不在调用者能力集内求值，它是"库内 root"。三个操作细节：
 
 - **子句顺序**：`WITH REFRESH` 与 `DURATION` 必须写在 `AUTHENTICATE` 之前，否则 `Parse error: Unexpected token 'WITH', expected Eof`。
-- **执行频率**：每个带 token 的请求都会求值一次（计数器实测 3 次请求 = 3 次求值；空队列时整请求约 2–8 ms）。所以 approve 之后不需要额外动作，下一次刷新列表/看板就顺带落库了。
-- **可用性边界**：`eval::surql` 抛错会中止整条语句，在 `AUTHENTICATE` 里就表现为**每个请求都 401 `There was a problem with authentication`**——fail-closed，不会变成越权，但会锁死登录。因此 `fn::ddl::auto_apply()` 有两道闸：只取 `source = "tag_type"`，且 `fn::ddl::enum_body()` 要求类型体严格匹配 `^'[A-Za-z_][A-Za-z0-9_]{0,63}'( \| '...')*$`（枚举 case 名在 `25_tag_core.surql` 里本来就被这个字符集约束），不合格的行直接标 `failed / auto_apply_unsafe_body`，**永远不进 `eval::surql`**。真被手工插入的行锁住时，root 一条 `UPDATE type_ddl:<id> SET status = "rejected";` 即可恢复。
+- **执行频率**：每个带 token 的请求都会求值一次（计数器实测 3 次请求 = 3 次求值；空队列时整请求约 2–8 ms），signin 与 refresh grant 也会求值。所以 approve 之后不需要额外动作，下一次刷新列表/看板、或前端 `renewSession()` 续期就顺带落库了。
+- **可用性边界**：`eval::surql` 抛错会中止整条语句，在 `AUTHENTICATE` 里就表现为**每个请求都 401 `There was a problem with authentication`**——fail-closed，不会变成越权，但会锁死登录（4.0.0 实测两次）。因此进入 `eval::surql` 的语句**只可能来自两处**：`fn::ddl::render_spec()` 对已校验 spec 的确定性渲染，或 `fn::ddl::render()` 对 `fn::ddl::enum_body()` 匹配的机器生成枚举体。手工插入的行既无 spec 又不符合枚举形状时，只会被标成 `failed / auto_apply_missing_spec` 或 `failed / auto_apply_unsafe_body`，**永远不进 `eval::surql`**。真被手工插入的行锁住时，root 一条 `UPDATE type_ddl:<id> SET status = "rejected";` 即可恢复。
 
 落库链路全部是 SurQL 函数：
 
 | 函数 | 作用 |
 | --- | --- |
-| `fn::ddl::check(name, body)` | 名称/类型体校验，返回错误码或 `NONE` |
+| `fn::ddl::scalars()` | 允许出现在 spec 里的标量名白名单 |
+| `fn::ddl::spec_error(spec, depth)` | 递归校验 spec（形态、深度、标识符、字段名、枚举 case），返回首个错误码或 `NONE` |
+| `fn::ddl::render_spec(spec, depth)` | 递归渲染出类型表达式（object 键按字典序，结果确定） |
+| `fn::ddl::spec_statement(name, spec)` | 名称 + spec → `{ error, body, statement }`，登记与落库共用的唯一入口 |
+| `fn::ddl::spec_hint(code)` | 错误码 → 面向调用方的说明文案 |
+| `fn::ddl::check(name, body)` | 名称/类型体终检（名称规则、内置名占用、长度 ≤4000、不含 `;` 与控制字符） |
 | `fn::ddl::render(name, body)` | 生成 `DEFINE TYPE OVERWRITE <name> AS <body>;` |
 | `fn::ddl::enum_body(body)` | 机器生成的顺序枚举类型体形状校验（`'a' \| 'b'`） |
-| `fn::ddl::auto_apply()` | 供 `AUTHENTICATE` 调用：只落 `tag_type` 行、每次最多 2 条、不安全即标失败 |
+| `fn::ddl::built_statement(row)` | 队列行 → 将要执行的语句 + 拒绝原因（`auto_apply_unsafe_body` / `auto_apply_missing_spec`） |
+| `fn::ddl::auto_apply()` | 供 `AUTHENTICATE` 调用：每次最多落 2 条已批准请求，不可证明安全即标失败 |
 | `fn::ddl::pending(limit)` | 列出 `approved` 请求及将要执行的语句（运维预览） |
-| `fn::ddl::apply_one(id, dry_run)` | 校验 → `eval::surql(statement)` → 标记 `applied` 并写 `applied_definition` |
+| `fn::ddl::apply_one(id, dry_run)` | 校验 → `eval::surql(statement)` → 标记 `applied` 并写 `applied_definition` / `applied_via` |
 | `fn::ddl::apply(limit, dry_run)` | 批量排水（全有或全无：一条坏请求会中止整条语句） |
 | `fn::ddl::mark_failed(id, reason)` | 记录被 `eval::surql` 中止、函数自身来不及写回的失败 |
 
 `eval::surql()` 就是"数据库内部执行 DDL"的入口：它接受**运行时字符串**，因此语句由库内函数渲染、由库内执行。它有两个硬性前提：
 
 - 服务端必须带 `--allow-eval-query '*'`。`eval::surql / eval::gql` **默认对所有人关闭**，不带这个开关时 root 调用也会得到 `Function 'eval::surql' is not allowed to be executed`；`SURREAL_CAPS_ALLOW_EVAL_QUERY` 取值为用户组名，`all/root/surql` 都会被判 `invalid eval query target name`，只有 `*` 可用。
-- 它按**调用者**身份执行。record 会话调 `fn::ddl::apply_one()` 仍然是 `IAM error: Not enough permissions to perform this action`；在加固预设下还会先被 `--deny-arbitrary-query record,guest` 挡在能力层之前。`AUTHENTICATE` 子句是唯一例外（它不属于调用者上下文）。`scripts/e2e_test.py` 的 "In-database native type applier (eval::surql) is root-only" 与 "The AUTHENTICATE hook materializes machine-built enum types" 两节把这些都断言下来。
+- 它按**调用者**身份执行。record 会话调 `fn::ddl::apply_one()` 仍然是 `IAM error: Not enough permissions to perform this action`；在加固预设下还会先被 `--deny-arbitrary-query record,guest` 挡在能力层之前。`AUTHENTICATE` 子句是唯一例外（它不属于调用者上下文）。`scripts/e2e_test.py` 的 "a RECORD session still cannot run the DDL applier directly" 与 "The AUTHENTICATE hook materializes an approved spec with no root step" 两节把这些都断言下来。
 
-`scripts/apply_types.py` 因此只服务 `manual` 通道：默认按行调用 `fn::ddl::apply_one`（失败隔离，失败时补写 `mark_failed`），`--batch` 则一次调用 `fn::ddl::apply`。等价的纯 curl 触发方式：
+落库**不需要任何外部脚本**：`scripts/apply_types.py` 已删除，CI 也不再调用它。批准的请求会在下一次认证时自动落地。若要手工验证/运维兜底，仍可用 root 会话直接调函数（`fn::ddl::apply_one` 逐条隔离，`fn::ddl::apply` 全有或全无）：
 
 ```bash
 curl -sS -X POST "$SURREAL_URL/sql" -u root:root \
   -H "Surreal-NS: ngac" -H "Surreal-DB: main" \
-  --data-binary "RETURN fn::ddl::apply(20, false);"
+  --data-binary "RETURN fn::ddl::pending(20);"
 ```
 
-一个已知限制：`eval::surql` 抛错会中止整条语句，`apply_one` 内的状态写回也随之回滚，所以批量的 `fn::ddl::apply` 是"全有或全无"；需要逐条隔离时用 `apply_one`（CLI 默认行为）。若在**已有数据**的 SCHEMAFULL 表上新增字段（例如 `applied_definition`），4.0 要求 `DEFINE FIELD ... MIGRATE EXISTING ROWS`，清理重建（`import_surql.py --reset`）不受影响。
+一个已知限制：`eval::surql` 抛错会中止整条语句，`apply_one` 内的状态写回也随之回滚，所以批量的 `fn::ddl::apply` 是"全有或全无"；需要逐条隔离时用 `apply_one`。另外实测：认证过程里 `auto_apply()` 的写入与业务语句同处一个事务，**请求本身失败（4xx）时队列写入会一起回滚**，所以一个失败的请求不会顺带落库；下一次成功的认证才会。若在**已有数据**的 SCHEMAFULL 表上新增字段（例如 `spec`、`applied_via`），4.0 要求 `DEFINE FIELD ... MIGRATE EXISTING ROWS`，清理重建（`import_surql.py --reset`）不受影响。
 
 `type_ddl_from_tag_type` 事件在注册 `kind = "enum"` 的命名类型时自动登记一条候选（body 为按声明顺序排列的字符串字面量联合），这是"trigger 委派"唯一能真正完成的部分：事件只能写数据，不能建类型。超管审批后由 `AUTHENTICATE` 钩子自动落库，随后该枚举类型可被 `enum::values('name')` 读出、也可作为字段类型获得声明顺序排序。
 

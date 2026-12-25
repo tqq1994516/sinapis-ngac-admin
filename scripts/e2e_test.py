@@ -1132,21 +1132,31 @@ def main() -> int:
     check(status == 400 and error_code(payload) == "unsupported_tag_primitive",
           "range<...> accepts exactly two numeric bounds", payload)
 
-    # ------------------------------------------------- DEFINE TYPE request queue
-    section("Native type (DEFINE TYPE) request queue")
+    # --------------------------------------- DEFINE TYPE requests are typed specs
+    section("Native type (DEFINE TYPE) requests carry structured specs")
 
     ddl_name = f"e2e_enum_{run}"
+    ddl_body = "{ code: string, stage: 'low' | 'high' }"
+    ddl_spec = {
+        "kind": "object",
+        "fields": {
+            "code": {"kind": "scalar", "name": "string"},
+            "stage": {"kind": "enum", "cases": ["low", "high"]},
+        },
+    }
     status, payload = api("POST", "/admin/types/requests", {
-        "name": ddl_name, "body": "'low' | 'high'", "reason": "e2e ordered enum",
+        "name": ddl_name, "spec": ddl_spec, "reason": "e2e structured spec",
     }, carol)
     request_row = data_of(payload).get("request", {})
     request_id = str(request_row.get("id", "")).split(":", 1)[-1]
     check(status == 201 and request_row.get("status") == "pending"
-          and request_row.get("requested_tenant") == "tenant:acme",
-          "tenant admin can file a native type request for its own tenant", payload)
+          and request_row.get("requested_tenant") == "tenant:acme"
+          and request_row.get("body") == ddl_body
+          and (request_row.get("spec") or {}).get("kind") == "object",
+          "tenant admin files a spec request and the body is rendered in-database", payload)
 
     status, payload = api("POST", "/admin/types/requests", {
-        "name": ddl_name, "body": "'a' | 'b'",
+        "name": ddl_name, "spec": ddl_spec,
     }, carol)
     check(status == 409 and error_code(payload) == "ddl_request_duplicate",
           "a pending request for the same type name is refused", payload)
@@ -1154,11 +1164,32 @@ def main() -> int:
     status, payload = api("POST", "/admin/types/requests", {
         "name": f"bad_{run}", "body": "'a' | 'b'; REMOVE TABLE node",
     }, carol)
-    check(status == 400 and error_code(payload) == "invalid_type_body",
-          "a multi-statement body is refused before it can reach the applier", payload)
+    check(status == 400 and error_code(payload) == "invalid_type_spec",
+          "free-text SurrealQL is refused, so no statement can be smuggled in", payload)
 
     status, payload = api("POST", "/admin/types/requests", {
-        "name": f"e2e_member_{run}", "body": "'a' | 'b'",
+        "name": f"badkind_{run}", "spec": {"kind": "nope"},
+    }, carol)
+    check(status == 400 and error_code(payload) == "spec_unknown_kind",
+          "an unknown spec kind is refused at request time", payload)
+
+    status, payload = api("POST", "/admin/types/requests", {
+        "name": f"badcase_{run}", "spec": {"kind": "enum", "cases": ["ok", "not ok"]},
+    }, carol)
+    check(status == 400 and error_code(payload) == "spec_bad_enum_case",
+          "an enum case that is not an identifier is refused", payload)
+
+    deep = {"kind": "scalar", "name": "string"}
+    for _ in range(9):
+        deep = {"kind": "array", "item": deep}
+    status, payload = api("POST", "/admin/types/requests", {
+        "name": f"deep_{run}", "spec": deep,
+    }, carol)
+    check(status == 400 and error_code(payload) == "spec_too_deep",
+          "spec nesting is bounded, so rendering cost is bounded", payload)
+
+    status, payload = api("POST", "/admin/types/requests", {
+        "name": f"e2e_member_{run}", "spec": {"kind": "enum", "cases": ["a", "b"]},
     }, alice)
     check(status == 403, "a plain tenant member cannot file a native type request", payload)
 
@@ -1184,40 +1215,56 @@ def main() -> int:
           and approved.get("approved_by") == "app_user:superadmin",
           "platform admin approves the request and records the approver", payload)
 
+    # ------------------------------ runtime materialization without any root step
+    section("The AUTHENTICATE hook materializes an approved spec with no root step")
+
+    queued = raw_sql(f"RETURN (SELECT VALUE status FROM type_ddl WHERE id = type::record('type_ddl', '{request_id}'));",
+                     as_root=True)[0].get("result") or []
+    check(queued == ["approved"], "approval writes data only: no DDL has run yet", queued)
+
+    types_before = raw_sql("RETURN object::keys((INFO FOR DB).types);", as_root=True)[0].get("result") or []
+    check(ddl_name not in types_before,
+          "the approved request has not been applied yet", {"type": ddl_name, "types": types_before})
+
+    wrong = raw_sql(f"RETURN fn::ddl::apply_one('type_ddl:{request_id}', false);", token=carol)
+    check(all(row.get("status") != "OK" for row in wrong),
+          "a RECORD session still cannot run the DDL applier directly", wrong)
+
+    status, payload = api("GET", "/auth/me", token=alice)
+    check(status == 200, "an ordinary authenticated request still succeeds", payload)
+
+    applied = raw_sql(
+        f"RETURN (SELECT status, applied_via, applied_definition FROM type_ddl "
+        f"WHERE id = type::record('type_ddl', '{request_id}'));",
+        as_root=True)[0].get("result") or []
+    check(bool(applied) and applied[0].get("status") == "applied"
+          and applied[0].get("applied_via") == "authenticate"
+          and applied[0].get("applied_definition") == f"DEFINE TYPE OVERWRITE {ddl_name} AS {ddl_body};",
+          "the AUTHENTICATE hook applied the spec with no root session involved", applied)
+
+    type_now = raw_sql(f"RETURN (INFO FOR DB).types.{ddl_name};", as_root=True)[0].get("result")
+    check(isinstance(type_now, str) and "'low' | 'high'" in type_now and "code: string" in type_now,
+          "the native type exists with the rendered members", type_now)
+
     status, payload = api("POST", f"/admin/types/requests/{request_id}/approve", {}, superadmin)
     check(status == 409 and error_code(payload) == "ddl_request_not_pending",
           "an already decided request cannot be decided twice", payload)
 
     status, payload = api("POST", "/admin/types/requests", {
-        "name": f"e2e_reject_{run}", "body": "'a' | 'b'",
+        "name": f"e2e_reject_{run}", "spec": {"kind": "enum", "cases": ["a", "b"]},
     }, superadmin)
     reject_id = str(data_of(payload).get("request", {}).get("id", "")).split(":", 1)[-1]
     status, payload = api("POST", f"/admin/types/requests/{reject_id}/reject", {"note": "no"}, superadmin)
     check(status == 200 and data_of(payload).get("request", {}).get("status") == "rejected",
           "platform admin can reject a request", payload)
 
-    # --------------------------------------------- native DDL applier is root-only
-    section("In-database native type applier (eval::surql) is root-only")
-
-    wrong = raw_sql(f"RETURN fn::ddl::apply_one('type_ddl:{request_id}', false);", token=carol)
-    check(all(row.get("status") != "OK" for row in wrong),
-          "a RECORD session cannot run the DDL applier", wrong)
-
-    types_after = raw_sql("RETURN object::keys((INFO FOR DB).types);", as_root=True)[0].get("result") or []
-    check(ddl_name not in types_after,
-          "the record attempt did not materialize the type", {"type": ddl_name, "types": types_after})
-
-    still = raw_sql(f"RETURN (SELECT VALUE status FROM type_ddl WHERE id = type::record('type_ddl', '{request_id}'));",
-                    as_root=True)[0].get("result") or []
-    check(still == ["approved"], "the approved request is untouched after the denied attempt", still)
-
-    preview = raw_sql("RETURN fn::ddl::apply(20, true);", as_root=True)[0].get("result") or {}
-    preview_rows = preview.get("results") or []
-    check(preview.get("failed") == 0
-          and any(row.get("name") == ddl_name
-                  and row.get("statement") == f"DEFINE TYPE OVERWRITE {ddl_name} AS 'low' | 'high';"
-                  for row in preview_rows),
-          "root gets the exact statement the applier would run (dry-run)", preview)
+    rejected = raw_sql(
+        f"RETURN (SELECT status, applied_definition FROM type_ddl "
+        f"WHERE id = type::record('type_ddl', '{reject_id}'));",
+        as_root=True)[0].get("result") or []
+    check(bool(rejected) and rejected[0].get("status") == "rejected"
+          and not rejected[0].get("applied_definition"),
+          "a rejected request never reaches the applier", rejected)
 
     # ------------------------- data-driven route / row / field permissions
     section("Route, row and field policies are configured as data and enforced in-database")
@@ -1367,10 +1414,11 @@ def main() -> int:
     raw_sql("CREATE type_ddl:e2e_manual_auto SET name = 'e2e_manual_auto_type', body = \"'x' | 'y'\", "
             "status = 'approved', source = 'manual';", as_root=True)
     api("GET", "/auth/me", token=superadmin)
-    manual_left = raw_sql("RETURN (SELECT VALUE status FROM type_ddl WHERE name = 'e2e_manual_auto_type');",
+    manual_left = raw_sql("RETURN (SELECT status, error FROM type_ddl WHERE name = 'e2e_manual_auto_type');",
                           as_root=True)[0].get("result") or []
-    check(manual_left == ["approved"],
-          "manual requests stay queued for the root applier, the hook never picks them up", manual_left)
+    check(bool(manual_left) and manual_left[0].get("status") == "failed"
+          and manual_left[0].get("error") == "auto_apply_missing_spec",
+          "a hand-inserted row without a spec fails closed instead of being executed", manual_left)
 
     # ------------------------------------------------------------------ summary
     print(f"\n==== RESULT: {PASSED} passed, {FAILED} failed ====")
