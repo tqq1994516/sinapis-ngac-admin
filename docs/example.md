@@ -396,6 +396,55 @@ curl -sS -X POST "$ORIGIN/signin" \
 - 原生 grant 的清理和撤销通过 SurrealDB `ACCESS ... PURGE` / `ACCESS ... REVOKE` 运维语句处理，不暴露为业务 Custom API。
 - 平台超管可通过节点/资源接口跨租户操作（如为 Globex 创建/删除节点与资源），因为 `platform_admin = true` 且 seed 中拥有显式跨租户 assoc。
 
+### 5.10 GraphQL 只读查询
+
+同一批数据也可以用 `/graphql` 读，权限仍是 NGAC 行级判定。前提：实例以**只读查询预设**启动（`--deny-arbitrary-query guest`），否则 record 用户会拿到 403。
+
+```bash
+# 只读查询预设（18002）：record 用户可用 /graphql
+surreal start "surrealkv://ngac-gql?versioned=true&retention=90d" \
+  --bind 127.0.0.1:18002 --user root --pass root --deny-arbitrary-query guest
+
+# alice 登录，取原生 access（WITH REFRESH 时是 {access, refresh} 对象）
+ACCESS=$(curl -sS -X POST http://127.0.0.1:18002/signin -H 'Content-Type: application/json' \
+  -d '{"ns":"ngac","db":"main","ac":"app_user","username":"alice","password":"Password#123"}' \
+  | python -c "import sys,json;print(json.load(sys.stdin)['token']['access'])")
+
+# 只返回 alice 能 read/manage 的资源，与 /api/ngac/main/resources 完全一致
+curl -sS -X POST http://127.0.0.1:18002/graphql \
+  -H "Surreal-NS: ngac" -H "Surreal-DB: main" \
+  -H "Authorization: Bearer $ACCESS" -H 'Content-Type: application/json' \
+  -d '{"query":"{ gqlResources(order:{asc:title}) { id title kind tenant } }"}'
+
+# 过滤 + 聚合 + 游标分页
+curl -sS -X POST http://127.0.0.1:18002/graphql \
+  -H "Surreal-NS: ngac" -H "Surreal-DB: main" \
+  -H "Authorization: Bearer $ACCESS" -H 'Content-Type: application/json' \
+  -d '{"query":"{ gqlResources_aggregate(groupBy:[kind]) { kind count } }"}'
+
+# 标签也按实体读权限过滤（alice 只看到自己可读实体上的标签）
+curl -sS -X POST http://127.0.0.1:18002/graphql \
+  -H "Surreal-NS: ngac" -H "Surreal-DB: main" \
+  -H "Authorization: Bearer $ACCESS" -H 'Content-Type: application/json' \
+  -d '{"query":"{ gqlEntityTags(where:{key:{eq:\"environment\"}}, limit:10) { key entity value_kind value_str } }"}'
+```
+
+对照关系：
+
+| 账号 | `gqlResources` | 说明 |
+| --- | --- | --- |
+| `alice` | 3 条（handbook / salary / nova_shared） | 与 `GET /resources` 逐条一致 |
+| `bob` | Acme 内可见部分 | 无 Globex |
+| `carol`（租户管理员） | 本租户全部 | 管理员可见性由 `can_read_policy_node` 决定 |
+| `superadmin` | 6 条跨租户 | `gqlNodes_aggregate.count = 37` |
+
+注意：
+
+- 只带 `X-Tenant` 头不会扩权：`fn::gql::ctx()` 只信 `$auth`，租户来自 `app_user`。
+- Schema 里只有 `signIn` / `signUp` 两个 mutation；`create/update/delete` 一律走 Custom API。
+- 匿名请求、被停用账号、`suspended` 租户成员访问 `/graphql` 返回 403/401，不会退化成空结果以外的信息泄露。
+- 行级谓词逐行求值，务必带 `where` / `limit`；无过滤全量拉取只适合小租户。
+
 ## 6. 本地运行与验证
 
 ### 6.1 启动 SurrealDB 4.0.0

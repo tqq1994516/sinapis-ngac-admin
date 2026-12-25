@@ -26,19 +26,21 @@
 │   ├── 43_api_services_admin.surql # 集团 / 租户 / 用户开通
 │   ├── 44_api_services_history.surql # VERSION 历史时间线与快照
 │   ├── 45_api_services_tags.surql  # 标签注册、写入、接口与 selector API
+│   ├── 46_graphql_readonly.surql   # GraphQL 只读视图与 $auth 派生上下文
 │   └── 50_api_routes.surql         # 27 条 DEFINE API 路由
 ├── example/seed/                   # 样例组织、策略、资源与 40_typed_tags.surql
 ├── scripts/
 │   ├── import_surql.py             # 按顺序导入，支持 --reset
 │   ├── validate_data.py            # 数据、模型和原生认证边界校验
-│   └── e2e_test.py                 # 原生 Bearer JWT + Custom API 端到端测试
+│   ├── e2e_test.py                 # 原生 Bearer JWT + Custom API 端到端测试
+│   └── graphql_test.py             # GraphQL 只读视图、行级权限与查询能力验证
 ├── frontend/
 │   ├── src/lib/surreal-auth.ts     # 原生 signup/signin/续期/revoke/invalidate
 │   ├── src/lib/custom-api.ts       # 原生 Bearer JWT + Custom API client
 │   ├── src/pages/HomePage/         # 资源、NGAC 检查、审计与图页面
 │   └── scripts/sdk-smoke.mjs       # 真实 WITH REFRESH 与封装登出验证
 └── .github/workflows/
-    ├── ci.yml                      # 启动、导入、数据校验、E2E、前端构建与 SDK smoke
+    ├── ci.yml                      # 启动、导入、数据校验、E2E、前端构建、SDK smoke 与 GraphQL 作业
     └── pages.yml                   # 临时数据库验证 + GitHub Pages 部署
 ```
 
@@ -55,6 +57,7 @@
 - **权限审计**：`/ngac/explain` 返回阻塞点、缺失 PC、活跃/过期证据；`/ngac/graph` 支持平台、集团、租户作用域。
 - **CRUD**：节点、策略边和资源，包含环检测、策略对校验、引用保护和 object 节点联动。
 - **多租户**：平台超管跨租户；集团管理员可查看本集团图并配置部分跨租户策略。
+- **GraphQL 只读查询**：`/graphql` 只暴露 `gql_resource` / `gql_node` / `gql_entity_tag` 三个 `AS SELECT` 只读视图，行级 `PERMISSIONS` 复用同一套 NGAC 判定；支持字段选择、`where`/`filter`、`order`、`limit`/`start`、聚合、游标分页和 `version`，不产生任何表写入 mutation，写操作仍走 Custom API。
 
 ## 快速开始
 
@@ -92,6 +95,32 @@ python scripts/e2e_test.py
 - 可覆盖环境变量：`SURREAL_URL`、`SURREAL_NS`、`SURREAL_DB`、`SURREAL_ACCESS`、`API_PREFIX`、`WAIT_SECONDS`
 
 `SELECT ... VERSION` 依赖 versioned SurrealKV。启动 URI 中的 `retention=90d` 将历史版本默认保留 90 天；物理回收发生在 compaction 时，不是到期同一秒的精确 TTL。它只回收版本快照，不会删除普通 `change_event` 行。若改用 `memory` 或不支持版本化的引擎，鉴权、标签和 CRUD 仍可用，但历史接口会返回引擎能力错误。
+
+### 两种启动预设与 GraphQL
+
+| 预设 | 启动参数 | Custom API | `/graphql`（record 用户） |
+| --- | --- | --- | --- |
+| 加固预设（默认） | `--deny-arbitrary-query record,guest` | 可用 | 403 `The HTTP route 'graphql' is forbidden` |
+| 只读查询预设 | `--deny-arbitrary-query guest` | 可用 | 可用，且只返回 NGAC 允许的行 |
+
+SurrealDB 4.0 把 `/graphql` 归入 record 用户的可执行查询能力，因此**能否用 GraphQL 由启动参数决定，而不是由 Schema 决定**。加固预设保留"客户端只能通过 Custom API 交互"的边界；需要 GraphQL 时改启动参数即可，表的 `PERMISSIONS NONE` 仍然拦住直接读表。
+
+```powershell
+# 只读查询预设（本地 18002）
+surreal start "surrealkv://ngac-data-graphql?versioned=true&retention=90d" --bind 127.0.0.1:18002 --user root --pass root `
+  --log warn --deny-arbitrary-query guest
+$env:SURREAL_URL="http://127.0.0.1:18002"
+python scripts\import_surql.py --reset
+python scripts\graphql_test.py
+```
+
+```bash
+# Linux / macOS
+surreal start "surrealkv://ngac-data-graphql?versioned=true&retention=90d" --bind 127.0.0.1:18002 --user root --pass root \
+  --log warn --deny-arbitrary-query guest &
+SURREAL_URL=http://127.0.0.1:18002 python scripts/import_surql.py --reset
+SURREAL_URL=http://127.0.0.1:18002 python scripts/graphql_test.py
+```
 
 ### 启动 JS SDK 前端
 
@@ -140,6 +169,42 @@ await logout();
 
 curl 场景可用原生 `/signin` 获取 JWT，完整示例见 [docs/example.md](docs/example.md)。
 
+## GraphQL 只读查询
+
+`framework/surql/46_graphql_readonly.surql` 定义三个只读视图，`DEFINE CONFIG GRAPHQL` 只把它们放进 Schema，`FUNCTIONS NONE`：
+
+| GraphQL 字段 | 视图 | 行级权限 |
+| --- | --- | --- |
+| `gqlResources` | `gql_resource` | `fn::resource::can_read($ctx.user_node, node)` |
+| `gqlNodes` | `gql_node` | 自身节点直通，其余走 `fn::authz::can_read_policy_node` |
+| `gqlEntityTags` | `gql_entity_tag` | `fn::tag::can_read($ctx, entity)` |
+
+```graphql
+query {
+  gqlResources(where: { kind: { eq: "salary" } }, order: { asc: title }, limit: 20) {
+    id title kind tenant owner
+  }
+  gqlResources_aggregate(groupBy: [kind]) { kind count }
+  gqlEntityTags(limit: 50) { key entity value_kind value_str value_float value_bool }
+}
+```
+
+```bash
+curl -s -X POST http://127.0.0.1:18002/graphql \
+  -H "Surreal-NS: ngac" -H "Surreal-DB: main" \
+  -H "Authorization: Bearer $ACCESS" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"{ gqlResources { id title tenant } }"}'
+```
+
+约束与取舍：
+
+- 视图是 `AS SELECT`，只有查询能力；Schema 里的 mutation 只有原生 `signIn` / `signUp`，没有 `create*/update*/delete*`。
+- 基础表仍是 `PERMISSIONS NONE`，不进入 Schema；视图权限表达式里调用的函数保留定义者执行上下文，所以 NGAC 图仍可遍历而客户端读不到图。
+- GraphQL 没有 middleware，`fn::gql::ctx()` 只从 `$auth` 重建用户/租户/集团/超管标记，忽略 `X-Tenant`。
+- 4.0.0 的 `FUNCTIONS INCLUDE` 不会把 `fn::*` 投影成字段（仅有函数时 Schema 生成直接失败），因此只读能力用视图表达，而不是函数白名单。
+- 行级谓词按行求值，每行都会重建一次上下文；大结果集请配合 `where` / `limit` / 游标分页使用。
+
 ## API 概览（27 条 `DEFINE API` 路由）
 
 除 `GET /health` 外，以下路由都要求原生 Bearer JWT。
@@ -176,9 +241,10 @@ curl 场景可用原生 `/signin` 获取 JWT，完整示例见 [docs/example.md]
 - `python scripts/import_surql.py [--reset]`：按 schema → graph migration → tag schema/events → NGAC/tag core → auth → services → routes → seed 顺序导入。
 - `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生认证边界和标签类型/值。
 - `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照，以及标签递归校验、默认值、接口、selector 和权限隔离。
+- `python scripts/graphql_test.py`：校验 GraphQL Schema 只有只读视图与 `signIn`/`signUp`、行级可见性与 Custom API 一致、filter/aggregate/游标分页可用；在加固预设下自动记为 SKIP。默认请求 `http://127.0.0.1:18000`，验证只读预设时用 `SURREAL_URL=http://127.0.0.1:18002 python scripts/graphql_test.py`。
 - `cd frontend; npm run lint; npm run build`：前端 TypeScript、ESLint 与生产构建。
 - `cd frontend; npm run test:sdk`：真实 SDK 注册、`WITH REFRESH` token 对、`$auth`、NGAC、资源、封装登出和 revoked refresh 重放失败。
-- GitHub Actions 在 Runner 临时目录启动 **versioned SurrealKV + `retention=90d`**，执行相同的数据、历史、标签与前端验证。
+- GitHub Actions 在 Runner 临时目录启动 **versioned SurrealKV + `retention=90d`**，执行相同的数据、历史、标签与前端验证；`graphql` 作业单独用只读查询预设启动 18003 并运行 GraphQL 套件。
 
 ## GitHub Pages
 

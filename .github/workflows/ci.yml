@@ -112,3 +112,79 @@ jobs:
             echo "===== surreal.log (tail) ====="
             tail -n 120 surreal.log || true
           fi
+
+  graphql:
+    name: GraphQL read-only views (read-only preset)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SURREAL_VERSION: "4.0.0"
+      SURREAL_URL: "http://127.0.0.1:18003"
+      SURREAL_USER: "root"
+      SURREAL_PASS: "root"
+      SURREAL_NS: "ngac"
+      SURREAL_DB: "main"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install SurrealDB ${{ env.SURREAL_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/surreal.tgz \
+            "https://github.com/surrealdb/surrealdb/releases/download/v${SURREAL_VERSION}/surreal-v${SURREAL_VERSION}.linux-amd64.tgz"
+          tar -xzf /tmp/surreal.tgz -C /tmp
+          chmod +x /tmp/surreal
+          sudo mv /tmp/surreal /usr/local/bin/surreal
+          surreal version
+
+      - name: Start read-only preset (record group may run read queries)
+        run: |
+          set -euo pipefail
+          nohup surreal start "surrealkv://${RUNNER_TEMP}/sinapis-ngac-graphql?versioned=true&retention=90d" \
+            --bind 127.0.0.1:18003 \
+            --user "$SURREAL_USER" \
+            --pass "$SURREAL_PASS" \
+            --log warn \
+            --deny-arbitrary-query guest \
+            > surreal-graphql.log 2>&1 &
+          echo $! > surreal-graphql.pid
+
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS "$SURREAL_URL/version" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "SurrealDB did not start in time; logs:" >&2
+            cat surreal-graphql.log >&2
+            exit 1
+          fi
+          curl -fsS "$SURREAL_URL/version"
+          echo
+
+      - name: Import framework and example seed data
+        run: python scripts/import_surql.py
+
+      - name: Verify GraphQL read-only surface, row parity and query features
+        run: python scripts/graphql_test.py
+
+      - name: Stop SurrealDB and show logs on failure
+        if: always()
+        run: |
+          if [ -f surreal-graphql.pid ]; then
+            kill "$(cat surreal-graphql.pid)" 2>/dev/null || true
+          fi
+          if [ -f surreal-graphql.log ]; then
+            echo "===== surreal-graphql.log (tail) ====="
+            tail -n 120 surreal-graphql.log || true
+          fi

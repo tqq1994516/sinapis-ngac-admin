@@ -52,6 +52,7 @@ Versioned SurrealKV: SELECT ... VERSION + retention=90d
 - **标签层**（`12_tag_schema.surql` + `25_tag_core.surql`）：不可变命名类型、标签定义/接口、实体标签关系、递归值校验、默认值/合并策略与 selector 权限过滤。
 - **事件层**（`15_events.surql`）：8 个默认同步事件在同一事务内维护 object/govern、资源投影、删除清理和 `change_event`；成功响应不依赖后续异步任务。
 - **历史服务**（`44_api_services_history.surql`）：以 `change_event` 定位版本边界，通过 `SELECT ... VERSION` 读取真实记录快照。
+- **GraphQL 只读层**（`46_graphql_readonly.surql`）：三个 `AS SELECT` 视图 + 行级 `PERMISSIONS`，复用同一套 NGAC 判定；写与会话仍走 Custom API。
 
 ## 3. 文件布局与导入顺序
 
@@ -71,6 +72,7 @@ framework/surql/
   43_api_services_admin.surql # group / tenant / user 开通
   44_api_services_history.surql # change_event + VERSION 历史服务
   45_api_services_tags.surql  # 标签注册、实体值、接口和 selector 服务
+  46_graphql_readonly.surql   # GraphQL 只读视图、$auth 上下文与 Schema 白名单
   50_api_routes.surql         # 27 条 DEFINE API 路由
 
 example/seed/
@@ -80,7 +82,7 @@ example/seed/
   40_typed_tags.surql         # 10 个命名类型、13 个标签定义与 17 条标签值
 ```
 
-导入顺序严格为：`00` → `10` → `11` → `12` → `15` → `20` → `25` → `30` → `40` → `41` → `42` → `43` → `44` → `45` → `50` → `example/seed/10` → `20` → `30` → `40`。本地/CI 均可直接运行 `python scripts/import_surql.py`（加 `--reset` 会先删除 `ngac` namespace 再导入）。`11` 是幂等图迁移；`15` 必须先于业务服务和 seed 导入；`12/25/45` 必须先于标签样例，使 `40_typed_tags.surql` 通过正式 `fn::tag::write` 校验路径写值。
+导入顺序严格为：`00` → `10` → `11` → `12` → `15` → `20` → `25` → `30` → `40` → `41` → `42` → `43` → `44` → `45` → `46` → `50` → `example/seed/10` → `20` → `30` → `40`。本地/CI 均可直接运行 `python scripts/import_surql.py`（加 `--reset` 会先删除 `ngac` namespace 再导入）。`11` 是幂等图迁移；`15` 必须先于业务服务和 seed 导入；`12/25/45` 必须先于标签样例，使 `40_typed_tags.surql` 通过正式 `fn::tag::write` 校验路径写值；`46` 必须晚于 `42/45`，因为视图权限表达式引用资源与标签读判定函数。
 
 ## 4. 数据模型
 
@@ -421,6 +423,30 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 | `assign_change_event` / `assoc_change_event` / `prohibit_change_event` | 捕获三类策略边变更 |
 
 所有授权关键事件均保持默认同步语义，没有使用 `ASYNC`；API 成功即表示图联动和时间线已在同一事务中完成。版本历史必须启动 `surrealkv://...?versioned=true&retention=90d`；SurrealDB 4.0.0 的 memory/SurrealMX 不提供本实现所需的 `VERSION` 读取。`retention=90d` 让 SurrealKV 在 compaction 时回收超过 90 天的历史版本，`0` 表示永久保留；它不是普通表 TTL，也不会自动删除 `change_event` 行。内联配置只优化常见低/中度节点的局部访问，超桶自动回退，不保证每次查询都命中缓存，也不等于全局性能基准。
+
+### 8.5 GraphQL 只读层
+
+Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧若只做"按条件取列表 / 聚合 / 分页"，GraphQL 能省掉一批路由和服务函数。`46_graphql_readonly.surql` 因此只增加只读能力，不改变写路径。
+
+**为什么用视图而不是函数白名单**：4.0.0 接受 `DEFINE CONFIG GRAPHQL ... FUNCTIONS INCLUDE fn::x`，但不会把 `fn::*` 投影成字段；只声明函数时 Schema 生成直接报 `Object Query must define one or more fields`。表会被投影，而 `AS SELECT` 建的表只生成查询字段（`gqlResources`、`gqlResource(id:)`、`gqlResources_aggregate`、`gqlResourcesConnection`），写入恒为 `FOR create, update, delete NONE`。
+
+| 项目 | 实现 |
+| --- | --- |
+| Schema 白名单 | `DEFINE CONFIG OVERWRITE GRAPHQL TABLES INCLUDE gql_resource, gql_node, gql_entity_tag FUNCTIONS NONE` |
+| 调用者上下文 | `fn::gql::ctx()` 只从 `$auth` 重建 `user_id / user_node / tenant_id / group_id / platform_admin`，拒绝 disabled 账号、无 NGAC node 账号和 suspended 租户 |
+| 资源行 | `fn::gql::can_read_resource` → `fn::resource::can_read`（read 或 manage） |
+| 策略节点行 | 自身 node 直通；其余 `fn::authz::can_read_policy_node`（平台超管 / 租户管理员审计范围 / 集团管理员） |
+| 标签行 | `fn::gql::can_read_entity` → `fn::tag::can_read` |
+| 投影形态 | record 引用与时间戳在视图中转成字符串，GraphQL 类型保持标量，客户端无需解析 record |
+
+两条实现细节：
+
+1. **视图权限里的函数仍按定义者上下文执行**。基础表保持 `PERMISSIONS NONE`，但权限表达式调用的 `fn::*` 属于已定义函数，能继续遍历 `node / assign / assoc / prohibit / govern`；客户端直接 `SELECT * FROM node` 得到空集。这是把 NGAC 判定放进行级权限的前提，`scripts/graphql_test.py` 会同时验证"能看到该看的"和"看不到不该看的"。
+2. **视图行 id 是 `<view_table>:<source_key>`**，因此不能拿 `$this.id` 直接当源记录；`fn::gql::node_from_view` 用 `record::id()` 取回 key 再重建 `node:<key>`，`$this.node` / `$this.entity` 这类投影字段则直接归一化为 record。
+
+**运行时前提**：4.0 把 `/graphql` 计入 record 用户的可执行查询能力。`--deny-arbitrary-query record,guest`（加固预设）下 record 用户访问 `/graphql` 返回 `403 The HTTP route 'graphql' is forbidden`；要开放只读查询需改成 `--deny-arbitrary-query guest`（只读查询预设）。两者都不影响 Custom API，且基础表的 `PERMISSIONS NONE` 始终拦住直接读表。CI 用独立的 `graphql` 作业在 18003 以只读查询预设验证，加固作业仍验证"客户端只能走 Custom API"的边界。
+
+**成本**：行级谓词按行求值，每行都会重建一次上下文并走一次 NGAC 闭包；视图查询应配合 `where` / `limit` / 游标分页，不建议无过滤全量拉取。若后续 4.x 支持函数投影，可把这三条谓词直接暴露为函数字段，视图可保留为兼容层。
 
 ## 9. SurrealDB 4.0.0 实现注意事项（已落到代码）
 

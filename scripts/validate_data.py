@@ -157,6 +157,23 @@ def main() -> int:
           "tag definitions use named types or only str/float/bool primitives", primitive_refs)
     check(len(db_info.get("apis", {})) == 27,
           "all 27 Custom API routes including typed tags are registered", sorted(db_info.get("apis", {})))
+
+    # --- GraphQL read-only surface ---------------------------------------------
+    graphql_config = db_info.get("configs", {}).get("GraphQL", "")
+    check("TABLES INCLUDE gql_resource, gql_node, gql_entity_tag" in graphql_config
+          and "FUNCTIONS NONE" in graphql_config,
+          "GraphQL exposes only the three read-only views and no functions", graphql_config)
+    gql_tables = {name: definition for name, definition in table_definitions.items()
+                  if name.startswith("gql_")}
+    check(set(gql_tables) == {"gql_resource", "gql_node", "gql_entity_tag"},
+          "exactly the three gql_ views exist", sorted(gql_tables))
+    check(all("AS SELECT" in definition and "FOR create, update, delete NONE" in definition
+              for definition in gql_tables.values()),
+          "every gql_ view is read-only: AS SELECT with create/update/delete NONE", gql_tables)
+    check(all("PERMISSIONS NONE" in table_definitions.get(name, "")
+              for name in ("resource", "node", "entity_tag", "assign", "assoc", "prohibit", "app_user")),
+          "base tables stay PERMISSIONS NONE behind the views",
+          {name: table_definitions.get(name) for name in ("resource", "node", "entity_tag")})
     check(len(entity_tags) == 17 and len(entity_interfaces) == 1,
           "typed tag seed contains 17 validated values and one attached interface")
     handbook_tags = [t for t in entity_tags if t.get("in") == "resource:res_acme_handbook"]
