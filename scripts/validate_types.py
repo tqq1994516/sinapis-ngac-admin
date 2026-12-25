@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Assert the native-type (DEFINE TYPE) queue is consistent with the database.
+
+Run after scripts/apply_types.py:
+
+    python scripts/validate_types.py
+
+Checks:
+  1. every `applied` request has a matching named type in INFO FOR DB,
+  2. no request is stuck in `approved` (the applier drains them),
+  3. `failed` requests carry an error message,
+  4. tag_value / tag_kind named types exist and cover the tag scalars.
+
+Environment overrides: SURREAL_URL, SURREAL_USER, SURREAL_PASS, SURREAL_NS, SURREAL_DB.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+BASE = os.environ.get("SURREAL_URL", "http://127.0.0.1:18000").rstrip("/")
+USER = os.environ.get("SURREAL_USER", "root")
+PASSWORD = os.environ.get("SURREAL_PASS", "root")
+NS = os.environ.get("SURREAL_NS", "ngac")
+DB = os.environ.get("SURREAL_DB", "main")
+
+PASSED = 0
+FAILED = 0
+
+
+def check(condition: bool, label: str, detail: object = None) -> None:
+    global PASSED, FAILED
+    if condition:
+        PASSED += 1
+        print(f"  PASS  {label}")
+    else:
+        FAILED += 1
+        print(f"  FAIL  {label}")
+        if detail is not None:
+            print(f"        {json.dumps(detail, ensure_ascii=False, default=str)[:800]}")
+
+
+def sql(query: str) -> list[object]:
+    auth = base64.b64encode(f"{USER}:{PASSWORD}".encode("utf-8")).decode("ascii")
+    req = urllib.request.Request(
+        f"{BASE}/sql",
+        data=query.encode("utf-8"),
+        headers={
+            "Authorization": f"Basic {auth}",
+            "Accept": "application/json",
+            "Content-Type": "text/plain",
+            "Surreal-NS": NS,
+            "Surreal-DB": DB,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            rows = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:300]}") from exc
+    errors = [row for row in rows if row.get("status") != "OK"]
+    if errors:
+        raise RuntimeError(str(errors[0].get("result"))[:400])
+    return [row.get("result") for row in rows]
+
+
+def main() -> int:
+    print(f"== native type queue consistency ({BASE} {NS}/{DB}) ==")
+    types = sql("(INFO FOR DB).types;")[0] or {}
+    rows = sql("SELECT name, status, error FROM type_ddl;")[0] or []
+
+    applied = [row for row in rows if row.get("status") == "applied"]
+    approved = [row for row in rows if row.get("status") == "approved"]
+    failed = [row for row in rows if row.get("status") == "failed"]
+
+    check(len(approved) == 0, "no request is left in approved state", approved)
+    check(all(row["name"] in types for row in applied),
+          "every applied request corresponds to a named type", [row["name"] for row in applied])
+    check(all((row.get("error") or "") != "" for row in failed),
+          "every failed request carries an error message", failed)
+    check(len({row["name"] for row in applied}) == len(applied),
+          "no type name was applied twice", [row["name"] for row in applied])
+
+    tag_value = str(types.get("tag_value", ""))
+    tag_kind = str(types.get("tag_kind", ""))
+    check(tag_value.startswith("DEFINE TYPE tag_value AS")
+          and "datetime" in tag_value and "record" in tag_value,
+          "tag_value accepts datetime and record scalars", tag_value)
+    check(tag_kind.startswith("DEFINE TYPE tag_kind AS") and "datetime" in tag_kind and "ref" in tag_kind,
+          "tag_kind covers datetime and ref kinds", tag_kind)
+
+    print(f"\n==== TYPES: {PASSED} passed, {FAILED} failed ====")
+    return 0 if FAILED == 0 else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:  # surface harness errors as a failure
+        print(f"FATAL: {type(exc).__name__}: {exc}", file=sys.stderr)
+        sys.exit(2)

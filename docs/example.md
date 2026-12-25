@@ -319,7 +319,7 @@ curl -sS "$BASE/history/assign/<assign_id>" -H "Authorization: Bearer $CAROL"
 
 ### 5.8 类型化标签：写入、接口与 selector
 
-样例 `40_typed_tags.surql` 注册了 10 个不可变命名类型、13 个标签定义、1 个接口和 17 条标签值。所有值都通过正式 `fn::tag::write` 写入，覆盖 record、variant、enum、flags、union、list、option、tuple、map、alias，以及 `str / float / bool` 三种基础标量；不支持 `result` 或 `int` 基础类型。
+样例 `40_typed_tags.surql` 注册了 10 个不可变命名类型、13 个标签定义、1 个接口和 17 条标签值。所有值都通过正式 `fn::tag::write` 写入，覆盖 record、variant、enum、flags、union、list、option、tuple、map、alias，以及 `str / float / bool / datetime / record` 五种基础标量；不支持 `result` 或 `int` 基础类型。
 
 ```bash
 # 已认证用户读取类型和标签定义；注册写操作仅平台超管可用
@@ -445,6 +445,66 @@ curl -sS -X POST http://127.0.0.1:18002/graphql \
 - 匿名请求、被停用账号、`suspended` 租户成员访问 `/graphql` 返回 403/401，不会退化成空结果以外的信息泄露。
 - 行级谓词逐行求值，务必带 `where` / `limit`；无过滤全量拉取只适合小租户。
 
+### 5.11 日期 / 引用标签与原生类型请求
+
+```bash
+# 平台超管注册一个 datetime 标签和一个 record<app_user> 标签
+curl -sS -X POST "$BASE/tags/definitions" \
+  -H "Authorization: Bearer $SUPER" -H 'Content-Type: application/json' \
+  -d '{"key":"reviewed_at","type":"datetime","applies_to":["resource"]}'
+
+curl -sS -X POST "$BASE/tags/definitions" \
+  -H "Authorization: Bearer $SUPER" -H 'Content-Type: application/json' \
+  -d '{"key":"reviewer","type":"record<app_user>","applies_to":["resource"]}'
+
+# 写入：datetime 需要 RFC 3339；record 需要能解析成真实 record 的引用
+curl -sS -X PUT "$BASE/tags/entity/resource/res_acme_handbook/reviewed_at" \
+  -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
+  -d '{"value":"2026-03-01T08:30:00Z"}'
+
+curl -sS -X PUT "$BASE/tags/entity/resource/res_acme_handbook/reviewer" \
+  -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
+  -d '{"value":"app_user:alice"}'
+
+# 范围查询走 value_time 索引；引用查询走 value_ref
+curl -sS -X POST "$BASE/tags/query" \
+  -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
+  -d '{"key":"reviewed_at","op":"gte","value":"2026-01-01T00:00:00Z"}'
+```
+
+拒绝语义（400 `tag_type_mismatch`，`details.code` 指明原因）：
+
+| 输入 | `details.code` |
+| --- | --- |
+| `"not-a-date"` | `expected_datetime` |
+| `"resource:res_acme_salary"`（`record<app_user>` 下） | `record_table_mismatch` |
+| `"app_user:not-there"`（无法解析成 record） | `expected_record_ref` |
+| `"record<NotAtable>"` 注册 | `unsupported_tag_primitive` |
+
+标签本身只存引用，不解引用目标行；引用目标是否可读仍由 NGAC 决定，不会因为写了标签而获得额外权限。
+
+```bash
+# 租户管理员提交一个原生类型请求（数据写入，不需要 DDL 权限）
+curl -sS -X POST "$BASE/admin/types/requests" \
+  -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
+  -d '{"name":"acme_env","body":"'"'"'dev'"'"' | '"'"'stage'"'"' | '"'"'prod'"'"'","reason":"acme 环境枚举"}'
+
+# 平台超管审批（只有它能决策）；随后由 root applier 落库
+curl -sS -X POST "$BASE/admin/types/requests/<request_id>/approve" \
+  -H "Authorization: Bearer $SUPER" -H 'Content-Type: application/json' -d '{"note":"ok"}'
+
+# 必须在服务器本机以 root 运行；record 会话执行 DEFINE TYPE 会得到 IAM error
+python scripts/apply_types.py
+```
+
+```bash
+# 审批后可用：枚举按声明顺序排序，可读值列表
+curl -sS -X POST "$ORIGIN/sql" -u root:root -H "Surreal-NS: ngac" -H "Surreal-DB: main" \
+  -H 'Content-Type: text/plain' --data-binary 'RETURN enum::values("acme_env");'
+```
+
+`tag_type` 注册 `kind = "enum"` 时会由 `type_ddl_from_tag_type` 事件自动登记一条候选请求（例如 seed 的 `core:region@1` 会生成 `tag_core_region_v1 AS 'nanjing' | 'shanghai' | 'beijing'`），审批后同样由 applier 落库。
+
 ## 6. 本地运行与验证
 
 ### 6.1 启动 SurrealDB 4.0.0
@@ -474,7 +534,7 @@ python scripts/e2e_test.py
 
 > 必须启用 versioned SurrealKV 才能运行历史校验。启动 URI 的 `retention=90d` 默认保留 90 天历史版本，由 compaction 回收过期快照，不是精确到秒的表 TTL，也不会删除普通 `change_event` 行。内存引擎可运行普通鉴权、标签和 CRUD，但无法提供本项目使用的 `SELECT ... VERSION` 能力。
 
-数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边及旧治理 ASSIGN 已清零、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、27 条 API，以及 10 个标签类型、13 个定义、17 条标签值、类型版本和 `str / float / bool` 标量边界。
+数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边及旧治理 ASSIGN 已清零、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、30 条 API，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record` 标量边界和原生类型请求队列一致性。
 
 ### 6.2 端到端测试覆盖（`scripts/e2e_test.py`）
 

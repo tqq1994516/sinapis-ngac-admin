@@ -7,7 +7,7 @@
 - 所有业务接口都通过 `DEFINE API` 暴露，配合自定义 middleware（`fn::mw::auth`）和 service function（`fn::api::*`）实现。
 - 认证只使用原生 **RECORD access + WITH REFRESH**（JS SDK 前端）。Custom API 接受原生 Bearer JWT，并通过 `$auth` 建立 NGAC 上下文，不提供自定义登录、刷新或登出业务接口。
 - 授权使用 **NGAC（Next Generation Access Control）** 图模型：`node` + `assign` / `assoc` / `prohibit` 三类带属性策略边，另以无属性轻量 `govern` 表达资源 object 到 OA 的固定治理关系。
-- 提供数据驱动的类型化标签：不可变命名类型、全局标签定义、接口默认值、递归运行时校验和权限过滤 selector；不支持 `result`，基础标量仅开放 `str / float / bool`。
+- 提供数据驱动的类型化标签：不可变命名类型、全局标签定义、接口默认值、递归运行时校验和权限过滤 selector；不支持 `result`，基础标量是 `str / float / bool / datetime / record`。
 - 支持永久（`until = NONE`）与有限期（`until = 未来时间`）的授权和禁止。
 - 提供决策解释（`/ngac/explain`）、完整 NGAC 图查询（`/ngac/graph`）和版本历史（`/history/:table/:id`）。
 - 使用同步 `EVENT` 自动完成资源与图模型联动，并将资源、节点和策略边变更写入 `change_event` 时间线索引。
@@ -73,7 +73,9 @@ framework/surql/
   44_api_services_history.surql # change_event + VERSION 历史服务
   45_api_services_tags.surql  # 标签注册、实体值、接口和 selector 服务
   46_graphql_readonly.surql   # GraphQL 只读视图、$auth 上下文与 Schema 白名单
-  50_api_routes.surql         # 27 条 DEFINE API 路由
+  46_graphql_readonly.surql   # GraphQL 只读视图与 Schema 白名单
+  47_type_ddl.surql           # 原生类型（DEFINE TYPE）请求队列
+  50_api_routes.surql         # 30 条 DEFINE API 路由
 
 example/seed/
   10_org_and_nodes.surql      # Nova 集团、Acme/Globex 租户、节点与 ASSIGN
@@ -182,11 +184,14 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 | `entity_tag` | 实体到 `tag_def` 的关系，保存校验后的值、查询投影和创建/修改人 |
 | `entity_interface` | 实体到接口的关系；分离接口不会删除已经写入的标签值 |
 
-**类型边界：**基础标量只接受 `str / float / bool`，不支持 `result`，也不开放 `int / decimal / bytes` 等其他标量。复合类型支持 `record / variant / enum / flags / union / list / option / tuple / map / alias`。命名类型只能引用已经注册的类型，注册 API 不提供类型更新，因此没有前向引用和递归类型；运行时校验深度上限为 16。
+**类型边界：**基础标量接受 `str / float / bool / datetime / record`，不支持 `result`，也不开放 `int / decimal / bytes` 等其他标量；`record<app_user>` 形式会额外校验引用表名，且只接受能被服务端解析成 record 的引用。复合类型支持 `record / variant / enum / flags / union / list / option / tuple / map / alias`。命名类型只能引用已经注册的类型，注册 API 不提供类型更新，因此没有前向引用和递归类型；运行时校验深度上限为 16。
 
 - `record` 校验必填、可选和未知字段；`variant` 使用 `{case, value?}`；`union` 必须恰好匹配一个分支。
 - `option` 通过请求是否包含 `value` 区分显式 `null/NONE` 与未传值；`map` 使用字符串键。
 - `float` 接受 JSON 数字（包括整数形式），根级浮点投影保存为 `value_float`。
+- `datetime` 只接受 RFC 3339 时间，投影保存为 `value_time`（可建索引、可做范围 selector）；`record` / `record<table>` 保存引用本身，投影保存为 `value_ref`，不会解引用目标行。
+- 值列使用命名类型约束：`DEFINE TYPE tag_value AS string | float | bool | datetime | record | array<...> | object`，字段声明为 `TYPE option<tag_value> | null`；`value_kind` 使用枚举类型 `tag_kind`（`str / float / bool / datetime / ref / array / object / variant / none`）。这样非标签标量（`bytes`、`uuid`、`geometry` 等）在进入校验器之前就被引擎挡住，同时保留显式 `null` 与未传值的区别。
+- 投影列（`value_str / value_float / value_bool / value_time / value_ref`）仍然是手写赋值，因为 4.0 的 `COMPUTED` 字段不能建索引；`value` 是唯一事实来源，投影只是可索引的影子列。
 - `flags` 的 Schema 保留稳定名称和 bit 分配，值使用唯一稳定名称数组，不因此开放整数基础类型。
 - 接口附加先预检所有必需项，再填默认值，避免部分写入；实体标签写入按平台/租户/集团作用域管理。
 - selector 支持 `eq / exists / contains / gt / gte / lt / lte`，候选结果逐条经过实体读权限检查；资源还会调用 `fn::resource::can_read`，不是仅按 tenant 过滤。
@@ -335,7 +340,7 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 
 ## 8. Custom API 路由与服务
 
-### 8.1 路由清单（27 条 `DEFINE API`）
+### 8.1 路由清单（30 条 `DEFINE API`）
 
 前缀：`/api/ngac/main`。
 
@@ -383,6 +388,9 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 | `GET /admin/tenants` | 按调用者角色返回全部/集团/本租户列表 |
 | `POST /admin/tenants` | 平台超管创建租户及 bootstrap 节点（PC/UA all/UA admin/UA member/OA root + 初始边 + 超管 assoc） |
 | `POST /admin/users` | 平台超管 / 租户管理员 / 集团管理员在权限范围内创建应用用户，分配 UA（支持 `uas` 数组） |
+| `GET /admin/types/requests` | 原生类型请求列表：超管全量，租户/集团管理员仅本作用域，普通成员 403 |
+| `POST /admin/types/requests` | 提交 `DEFINE TYPE` 请求（名称与类型体白名单校验，重复 pending 返回 409） |
+| `POST /admin/types/requests/:id/approve`、`.../reject` | 仅平台超管可决策，记录审批人与备注 |
 
 ### 8.2 统一响应与错误码
 
@@ -447,6 +455,27 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 **运行时前提**：4.0 把 `/graphql` 计入 record 用户的可执行查询能力。`--deny-arbitrary-query record,guest`（加固预设）下 record 用户访问 `/graphql` 返回 `403 The HTTP route 'graphql' is forbidden`；要开放只读查询需改成 `--deny-arbitrary-query guest`（只读查询预设）。两者都不影响 Custom API，且基础表的 `PERMISSIONS NONE` 始终拦住直接读表。CI 用独立的 `graphql` 作业在 18003 以只读查询预设验证，加固作业仍验证"客户端只能走 Custom API"的边界。
 
 **成本**：行级谓词按行求值，每行都会重建一次上下文并走一次 NGAC 闭包；视图查询应配合 `where` / `limit` / 游标分页，不建议无过滤全量拉取。若后续 4.x 支持函数投影，可把这三条谓词直接暴露为函数字段，视图可保留为兼容层。
+
+### 8.6 原生类型（`DEFINE TYPE`）请求队列
+
+`47_type_ddl.surql` 把"运行时创建原生类型"做成三段式，因为 **DDL 无法在 record 会话里执行**：
+
+| 事实（4.0.0 实测） | 结果 |
+| --- | --- |
+| Custom API 的 `THEN` 里写 `DEFINE TYPE` | `IAM error: Not enough permissions to perform this action` |
+| root 定义的 `DEFINE FUNCTION` 体内写 `DEFINE TYPE`，record 用户调用 | 同上（函数按调用者权限执行，没有 definer 提权） |
+| `DEFINE EVENT` 里写 `DEFINE TYPE`，record 用户写入触发 | `Error while processing event ...: IAM error: Not enough permissions` |
+| root / ns / db 的 owner 或 editor 执行 | 成功，且函数体内的 DDL 在**调用时**生效，不是定义时 |
+
+因此队列的职责只有三件：
+
+1. **登记**：`POST /admin/types/requests`（平台超管、租户管理员、集团管理员）。函数校验类型名（`^[a-z][a-z0-9_]{1,63}$`、不占用内置类型名）与类型体（≤4000 字符、不含 `;` 和控制字符，避免追加第二条语句），同名 `pending/approved` 返回 409。
+2. **审批**：`POST /admin/types/requests/:id/approve|reject`，只有 `platform_admin` 能调用；记录 `approved_by / approved_at / decision_note`。
+3. **落库**：`scripts/apply_types.py` 用 root 凭据读取 `approved` 行，重新校验后执行 `DEFINE TYPE OVERWRITE <name> AS <body>;`，把行标记为 `applied` 或 `failed` 并写入错误。
+
+`type_ddl_from_tag_type` 事件在注册 `kind = "enum"` 的命名类型时自动登记一条候选（body 为按声明顺序排列的字符串字面量联合），这是"trigger 委派"唯一能真正完成的部分：事件只能写数据，不能建类型。超管审批后由 applier 落库，随后该枚举类型可被 `enum::values('name')` 读出、也可作为字段类型获得声明顺序排序。
+
+授权仍走 NGAC：`fn::ddl::can_request` 复用 `fn::authz::is_tenant_admin` / `is_group_admin` 与 `ctx.platform_admin`；`fn::ddl::visible` 决定列表可见范围，审批权限不再引入第二套 RBAC 表。
 
 ## 9. SurrealDB 4.0.0 实现注意事项（已落到代码）
 

@@ -88,6 +88,14 @@ jobs:
       - name: Run end-to-end custom API test suite
         run: python scripts/e2e_test.py
 
+      - name: Apply approved native types as root
+        run: |
+          python scripts/apply_types.py --dry-run
+          python scripts/apply_types.py
+
+      - name: Assert the approved native type is usable
+        run: python scripts/validate_types.py
+
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci

@@ -375,3 +375,45 @@ DEFINE API OVERWRITE '/admin/users'
     THEN {
       fn::api::user_create($request)
     };
+
+-- ---------------------------------------------------------------------------
+-- Administration (native type / DEFINE TYPE request queue)
+-- Filing is open to platform, tenant and group administrators; only the platform
+-- administrator may approve. DDL itself runs in scripts/apply_types.py with root
+-- credentials, because a RECORD session cannot execute DEFINE TYPE.
+-- ---------------------------------------------------------------------------
+DEFINE API OVERWRITE '/admin/types/requests'
+  FOR any
+  PERMISSIONS FULL
+  FOR get
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::ddl::list($request.context.ctx, IF type::is_string($request.query.status) { string::trim($request.query.status) } ELSE { "" })
+    }
+  FOR post
+    MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::ddl::request($request.context.ctx, $request.body)
+    };
+
+DEFINE API OVERWRITE '/admin/types/requests/:id/approve'
+  FOR any
+  PERMISSIONS FULL
+  FOR post
+    MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::ddl::decide($request.context.ctx, $request.params.id, "approve", $request.body.note)
+    };
+
+DEFINE API OVERWRITE '/admin/types/requests/:id/reject'
+  FOR any
+  PERMISSIONS FULL
+  FOR post
+    MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::ddl::decide($request.context.ctx, $request.params.id, "reject", $request.body.note)
+    };

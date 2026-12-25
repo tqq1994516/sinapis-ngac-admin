@@ -27,7 +27,8 @@
 │   ├── 44_api_services_history.surql # VERSION 历史时间线与快照
 │   ├── 45_api_services_tags.surql  # 标签注册、写入、接口与 selector API
 │   ├── 46_graphql_readonly.surql   # GraphQL 只读视图与 $auth 派生上下文
-│   └── 50_api_routes.surql         # 27 条 DEFINE API 路由
+│   ├── 47_type_ddl.surql          # 原生类型（DEFINE TYPE）请求队列
+│   └── 50_api_routes.surql         # 30 条 DEFINE API 路由
 ├── example/seed/                   # 样例组织、策略、资源与 40_typed_tags.surql
 ├── scripts/
 │   ├── import_surql.py             # 按顺序导入，支持 --reset
@@ -50,7 +51,7 @@
 - **Custom API 只处理业务**：所有受保护请求使用 `Authorization: Bearer <原生JWT>`，middleware 只信任 `$auth`。
 - **无自定义认证接口**：不存在 `/auth/login`、`/auth/refresh`、`/auth/logout`；`X-Access-Token` 与 `Authorization: Token` 不是回退路径。
 - **NGAC 鉴权**：PC / UA / OA / object 节点与 ASSIGN / ASSOC / PROHIBIT 三类边；支持永久和有限期授权/禁止。
-- **类型化标签**：支持 record、variant、enum、flags、union、list、option、tuple、map、alias；基础标量只有 `str / float / bool`，明确不支持 `result`；标签值固定命名类型版本，接口可填默认值，selector 逐条执行实体读权限过滤。
+- **类型化标签**：支持 record、variant、enum、flags、union、list、option、tuple、map、alias；基础标量是 `str / float / bool / datetime / record`，明确不支持 `result`；标签值固定命名类型版本，接口可填默认值，selector 逐条执行实体读权限过滤。
 - **图执行优化**：资源治理使用无属性 `LIGHTWEIGHT govern`；`node` 配置 `INLINE EDGES 128 INLINE REFERENCES 64`，图遍历与 `<~` 反查可命中内联缓存，超容量自动回退索引。
 - **同步事件**：资源创建、标题同步、删除清理由事务内 EVENT 自动完成；策略和资源变更自动写入 `change_event`，不使用非确定性的异步鉴权副作用。
 - **版本历史**：`GET /history/:table/:id` 返回时间线和快照；`?at=` 通过 `SELECT ... VERSION` 读取任意时间点，包括删除前状态；SurrealKV 配置 `retention=90d`，由 compaction 回收过期历史版本。
@@ -205,7 +206,7 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 - 4.0.0 的 `FUNCTIONS INCLUDE` 不会把 `fn::*` 投影成字段（仅有函数时 Schema 生成直接失败），因此只读能力用视图表达，而不是函数白名单。
 - 行级谓词按行求值，每行都会重建一次上下文；大结果集请配合 `where` / `limit` / 游标分页使用。
 
-## API 概览（27 条 `DEFINE API` 路由）
+## API 概览（30 条 `DEFINE API` 路由）
 
 除 `GET /health` 外，以下路由都要求原生 Bearer JWT。
 
@@ -235,12 +236,17 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 | `POST /admin/groups` | 创建集团及默认节点与策略边 |
 | `GET /admin/tenants`、`POST /admin/tenants` | 租户列表 / 创建 |
 | `POST /admin/users` | 创建应用用户并分配 UA |
+| `GET /admin/types/requests[?status=]` | 原生类型请求列表（超管全量，租户/集团管理员仅本作用域） |
+| `POST /admin/types/requests` | 提交 `DEFINE TYPE` 请求（超管、租户管理员、集团管理员） |
+| `POST /admin/types/requests/:id/approve`、`.../reject` | 批准 / 驳回（仅平台超管） |
 
 ## 测试与 CI
 
 - `python scripts/import_surql.py [--reset]`：按 schema → graph migration → tag schema/events → NGAC/tag core → auth → services → routes → seed 顺序导入。
 - `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生认证边界和标签类型/值。
-- `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照，以及标签递归校验、默认值、接口、selector 和权限隔离。
+- `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照，以及标签递归校验、日期/引用标量、默认值、接口、selector、原生类型请求队列和权限隔离。
+- `python scripts/apply_types.py [--dry-run]`：用 **root 会话**把已批准的 `DEFINE TYPE` 请求落库；record 用户无法执行 DDL，这是唯一入口。
+- `python scripts/validate_types.py`：校验队列与类型注册表一致（无滞留 approved、applied 都有对应类型、`tag_value`/`tag_kind` 覆盖新标量）。
 - `python scripts/graphql_test.py`：校验 GraphQL Schema 只有只读视图与 `signIn`/`signUp`、行级可见性与 Custom API 一致、filter/aggregate/游标分页可用；在加固预设下自动记为 SKIP。默认请求 `http://127.0.0.1:18000`，验证只读预设时用 `SURREAL_URL=http://127.0.0.1:18002 python scripts/graphql_test.py`。
 - `cd frontend; npm run lint; npm run build`：前端 TypeScript、ESLint 与生产构建。
 - `cd frontend; npm run test:sdk`：真实 SDK 注册、`WITH REFRESH` token 对、`$auth`、NGAC、资源、封装登出和 revoked refresh 重放失败。

@@ -65,8 +65,10 @@ DEFINE FUNCTION OVERWRITE fn::tag::expr_valid($expr: any, $depth: int) -> bool {
   };
   IF type::is_string($expr) {
     -- This is intentionally exhaustive: int/decimal/bytes/result and every
-    -- other primitive are outside this tag system.
-    RETURN $expr IN ["str", "float", "bool"];
+    -- other primitive are outside this tag system. datetime and record
+    -- references are supported because they are tagged scalars, not results.
+    RETURN $expr IN ["str", "float", "bool", "datetime", "record"]
+      OR string::matches(<string>$expr, /^record<[a-z_][a-z0-9_]{0,63}>$/);
   };
   LET $type = fn::tag::type_record($expr);
   IF $type = NONE {
@@ -189,7 +191,25 @@ DEFINE FUNCTION OVERWRITE fn::tag::validate($expr: any, $value: any, $depth: int
     IF $expr = "bool" {
       RETURN IF type::is_bool($value) THEN fn::tag::ok() ELSE fn::tag::invalid("expected_bool", "Expected a boolean", "") END;
     };
-    RETURN fn::tag::invalid("unsupported_tag_primitive", "Only str, float and bool primitives are supported; result is not supported", "");
+    IF $expr = "datetime" {
+      RETURN IF type::is_datetime($value) THEN fn::tag::ok() ELSE fn::tag::invalid("expected_datetime", "Expected an RFC 3339 datetime", "") END;
+    };
+    IF $expr = "record" {
+      RETURN IF type::is_record($value) THEN fn::tag::ok() ELSE fn::tag::invalid("expected_record_ref", "Expected a record reference", "") END;
+    };
+    IF string::matches(<string>$expr, /^record<[a-z_][a-z0-9_]{0,63}>$/) {
+      -- record<table> pins the referenced table; the tag stores the reference,
+      -- never the referenced record itself.
+      LET $table = string::replace(string::replace(<string>$expr, "record<", ""), ">", "");
+      IF !type::is_record($value) {
+        RETURN fn::tag::invalid("expected_record_ref", "Expected a record reference", "");
+      };
+      IF string::split(<string>$value, ":")[0] != $table {
+        RETURN fn::tag::invalid("record_table_mismatch", "Record reference points at an unexpected table", "");
+      };
+      RETURN fn::tag::ok();
+    };
+    RETURN fn::tag::invalid("unsupported_tag_primitive", "Only str, float, bool, datetime and record primitives are supported; result is not supported", "");
   };
 
   LET $type = fn::tag::type_record($expr);
@@ -430,16 +450,22 @@ DEFINE FUNCTION OVERWRITE fn::tag::write($ctx: object, $entity: record, $key: st
   LET $kind = IF $def.type_ref = "str" { "str" }
     ELSE IF $def.type_ref = "float" { "float" }
     ELSE IF $def.type_ref = "bool" { "bool" }
-    ELSE IF $type.kind = "variant" { "variant" }
+    ELSE IF $def.type_ref = "datetime" { "datetime" }
+    ELSE IF $def.type_ref = "record" OR string::matches(<string>$def.type_ref, /^record<[a-z_][a-z0-9_]{0,63}>$/) { "ref" }
+    ELSE IF $type != NONE AND $type.kind = "variant" { "variant" }
     ELSE IF $candidate = NONE OR $candidate = NULL { "none" }
     ELSE IF type::is_array($candidate) { "array" }
     ELSE IF type::is_object($candidate) { "object" }
     ELSE IF type::is_bool($candidate) { "bool" }
+    ELSE IF type::is_datetime($candidate) { "datetime" }
+    ELSE IF type::is_record($candidate) { "ref" }
     ELSE IF type::is_int($candidate) OR type::is_float($candidate) { "float" }
     ELSE { "str" };
   LET $value_str = IF $kind = "str" { $candidate } ELSE { NONE };
   LET $value_float = IF $def.type_ref = "float" { <float>$candidate } ELSE { NONE };
   LET $value_bool = IF $kind = "bool" AND type::is_bool($candidate) { $candidate } ELSE { NONE };
+  LET $value_time = IF type::is_datetime($candidate) { $candidate } ELSE { NONE };
+  LET $value_ref = IF type::is_record($candidate) { <record>$candidate } ELSE { NONE };
   LET $variant_case = IF $kind = "variant" { $candidate.case } ELSE { NONE };
   LET $type_version = IF $type != NONE { $type.version } ELSE { NONE };
   LET $status = IF $existing = NONE { 201 } ELSE { 200 };
@@ -455,6 +481,8 @@ DEFINE FUNCTION OVERWRITE fn::tag::write($ctx: object, $entity: record, $key: st
       value_str = $value_str,
       value_float = $value_float,
       value_bool = $value_bool,
+      value_time = $value_time,
+      value_ref = $value_ref,
       variant_case = $variant_case,
       created_by = $ctx.user_id,
       updated_by = $ctx.user_id;
@@ -467,6 +495,8 @@ DEFINE FUNCTION OVERWRITE fn::tag::write($ctx: object, $entity: record, $key: st
       value_str = $value_str,
       value_float = $value_float,
       value_bool = $value_bool,
+      value_time = $value_time,
+      value_ref = $value_ref,
       variant_case = $variant_case,
       updated_at = time::now(),
       updated_by = $ctx.user_id;

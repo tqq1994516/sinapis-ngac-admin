@@ -932,6 +932,136 @@ def main() -> int:
     if status == 201:
         check(api("DELETE", f"/ngac/nodes/ua_super_{run}", token=superadmin)[0] == 200, "superadmin can delete cross-tenant node")
 
+    # ------------------------------------------------------- datetime / record
+    section("Tag scalars: datetime and record references")
+
+    def written_tag(payload: object) -> dict:
+        """Write endpoints return the saved tag either at data.tag or at data."""
+        data = data_of(payload)
+        tag = data.get("tag") if isinstance(data, dict) else None
+        return tag if isinstance(tag, dict) else (data if isinstance(data, dict) else {})
+
+    def failure_detail(payload: object) -> dict:
+        error = payload.get("error") if isinstance(payload, dict) else None
+        details = error.get("details") if isinstance(error, dict) else None
+        return details if isinstance(details, dict) else {}
+
+    dt_key = f"e2e_dt_{run}"
+    status, payload = api("POST", "/tags/definitions", {
+        "key": dt_key, "type": "datetime", "applies_to": ["resource"],
+    }, superadmin)
+    check(status == 201, "platform admin can register a datetime tag definition", payload)
+
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", dt_key, "2026-03-01T08:30:00Z")
+    dt_tag = written_tag(payload)
+    check(status in (200, 201) and dt_tag.get("value_kind") == "datetime"
+          and str(dt_tag.get("value_time", "")).startswith("2026-03-01"),
+          "datetime tag stores a scalar datetime and projects value_time", payload)
+
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", dt_key, "not-a-date")
+    check(status == 400 and error_code(payload) == "tag_type_mismatch"
+          and failure_detail(payload).get("code") == "expected_datetime",
+          "datetime tag rejects a non-RFC3339 string", payload)
+
+    status, payload = api("POST", "/tags/query", {
+        "key": dt_key, "op": "gte", "value": "2026-01-01T00:00:00Z",
+    }, carol)
+    check(status == 200 and data_of(payload).get("count") == 1,
+          "datetime tags take part in range selectors", payload)
+
+    ref_key = f"e2e_ref_{run}"
+    status, payload = api("POST", "/tags/definitions", {
+        "key": ref_key, "type": "record<app_user>", "applies_to": ["resource"],
+    }, superadmin)
+    check(status == 201, "platform admin can register a record<app_user> tag definition", payload)
+
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", ref_key, "app_user:alice")
+    ref_tag = written_tag(payload)
+    check(status in (200, 201) and ref_tag.get("value_kind") == "ref"
+          and ref_tag.get("value_ref") == "app_user:alice",
+          "record tag stores the reference and projects value_ref", payload)
+
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", ref_key, "resource:res_acme_salary")
+    check(status == 400 and error_code(payload) == "tag_type_mismatch"
+          and failure_detail(payload).get("code") == "record_table_mismatch",
+          "record<app_user> rejects a reference to another table", payload)
+
+    # JSON can only carry a reference the server can resolve; a dangling key stays a
+    # plain string and is refused, so no tag can point at a missing row by accident.
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", ref_key, "app_user:not-there")
+    check(status == 400 and failure_detail(payload).get("code") == "expected_record_ref",
+          "record tag refuses a reference that does not resolve to a record", payload)
+
+    status, payload = api("POST", "/tags/definitions", {
+        "key": f"e2e_badref_{run}", "type": "record<NotAtable>", "applies_to": ["resource"],
+    }, superadmin)
+    check(status == 400 and error_code(payload) == "unsupported_tag_primitive",
+          "record<...> requires a lowercase table name", payload)
+
+    # ------------------------------------------------- DEFINE TYPE request queue
+    section("Native type (DEFINE TYPE) request queue")
+
+    ddl_name = f"e2e_enum_{run}"
+    status, payload = api("POST", "/admin/types/requests", {
+        "name": ddl_name, "body": "'low' | 'high'", "reason": "e2e ordered enum",
+    }, carol)
+    request_row = data_of(payload).get("request", {})
+    request_id = str(request_row.get("id", "")).split(":", 1)[-1]
+    check(status == 201 and request_row.get("status") == "pending"
+          and request_row.get("requested_tenant") == "tenant:acme",
+          "tenant admin can file a native type request for its own tenant", payload)
+
+    status, payload = api("POST", "/admin/types/requests", {
+        "name": ddl_name, "body": "'a' | 'b'",
+    }, carol)
+    check(status == 409 and error_code(payload) == "ddl_request_duplicate",
+          "a pending request for the same type name is refused", payload)
+
+    status, payload = api("POST", "/admin/types/requests", {
+        "name": f"bad_{run}", "body": "'a' | 'b'; REMOVE TABLE node",
+    }, carol)
+    check(status == 400 and error_code(payload) == "invalid_type_body",
+          "a multi-statement body is refused before it can reach the applier", payload)
+
+    status, payload = api("POST", "/admin/types/requests", {
+        "name": f"e2e_member_{run}", "body": "'a' | 'b'",
+    }, alice)
+    check(status == 403, "a plain tenant member cannot file a native type request", payload)
+
+    status, payload = api("GET", f"/admin/types/requests?status=pending", token=carol)
+    own = data_of(payload).get("requests", [])
+    check(status == 200 and all(r.get("requested_tenant") in (None, "tenant:acme") for r in own)
+          and any(r.get("name") == ddl_name for r in own),
+          "tenant admin only lists requests inside its own tenant", payload)
+
+    status, payload = api("GET", "/admin/types/requests?status=pending", token=superadmin)
+    every = data_of(payload).get("requests", [])
+    check(status == 200
+          and any(r.get("requested_tenant") == "tenant:acme" for r in every)
+          and any(r.get("source") == "tag_type" and r.get("tag_type") for r in every),
+          "platform admin lists every tenant plus auto-filed enum requests", payload)
+
+    status, payload = api("POST", f"/admin/types/requests/{request_id}/approve", {"note": "ok"}, carol)
+    check(status == 403, "tenant admin cannot approve its own native type request", payload)
+
+    status, payload = api("POST", f"/admin/types/requests/{request_id}/approve", {"note": "e2e"}, superadmin)
+    approved = data_of(payload).get("request", {})
+    check(status == 200 and approved.get("status") == "approved"
+          and approved.get("approved_by") == "app_user:superadmin",
+          "platform admin approves the request and records the approver", payload)
+
+    status, payload = api("POST", f"/admin/types/requests/{request_id}/approve", {}, superadmin)
+    check(status == 409 and error_code(payload) == "ddl_request_not_pending",
+          "an already decided request cannot be decided twice", payload)
+
+    status, payload = api("POST", "/admin/types/requests", {
+        "name": f"e2e_reject_{run}", "body": "'a' | 'b'",
+    }, superadmin)
+    reject_id = str(data_of(payload).get("request", {}).get("id", "")).split(":", 1)[-1]
+    status, payload = api("POST", f"/admin/types/requests/{reject_id}/reject", {"note": "no"}, superadmin)
+    check(status == 200 and data_of(payload).get("request", {}).get("status") == "rejected",
+          "platform admin can reject a request", payload)
+
     # ------------------------------------------------------------------ summary
     print(f"\n==== RESULT: {PASSED} passed, {FAILED} failed ====")
     return 0 if FAILED == 0 else 1

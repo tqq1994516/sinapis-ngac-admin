@@ -113,11 +113,14 @@ DEFINE FUNCTION OVERWRITE fn::api::tag_def_create($req: object) -> object {
   };
 
   LET $raw_type = $body.type;
-  IF type::is_string($raw_type) AND $raw_type NOT IN ["str", "float", "bool"] AND !string::starts_with($raw_type, "tag_type:") {
-    RETURN fn::http::error(400, "unsupported_tag_primitive", "Only str, float and bool primitives are supported; result is not supported", {});
+  LET $primitive = type::is_string($raw_type)
+    AND ($raw_type IN ["str", "float", "bool", "datetime", "record"]
+      OR string::matches(<string>$raw_type, /^record<[a-z_][a-z0-9_]{0,63}>$/));
+  IF type::is_string($raw_type) AND !$primitive AND !string::starts_with($raw_type, "tag_type:") {
+    RETURN fn::http::error(400, "unsupported_tag_primitive", "Only str, float, bool, datetime and record primitives are supported; result is not supported", {});
   };
   LET $named = fn::tag::type_record($raw_type);
-  LET $type_ref = IF type::is_string($raw_type) AND $raw_type IN ["str", "float", "bool"] { $raw_type }
+  LET $type_ref = IF $primitive { $raw_type }
     ELSE IF $named != NONE { $named.id }
     ELSE { NONE };
   IF $type_ref = NONE {

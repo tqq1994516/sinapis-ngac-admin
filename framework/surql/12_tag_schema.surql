@@ -1,8 +1,21 @@
 -- framework/surql/12_tag_schema.surql
--- Typed metadata / tag registry. Primitive values are deliberately limited to
--- str / float / bool. Named immutable type definitions provide record, variant,
--- enum, flags, union, list, option, tuple, map and alias semantics. There is no
--- result type and no runtime resource/stream/future/function type.
+-- Typed metadata / tag registry. Primitive values are str / float / bool plus
+-- datetime and record references (e.g. record<app_user>). Named immutable type
+-- definitions provide record, variant, enum, flags, union, list, option, tuple,
+-- map and alias semantics. There is no result type and no runtime
+-- resource/stream/future/function type.
+
+-- Named types (SurrealDB 4.0 `DEFINE TYPE`) give the stored value column and the
+-- kind vocabulary engine-level validation, so junk that is not a tag scalar can
+-- never reach the registry validator.
+DEFINE TYPE IF NOT EXISTS tag_kind AS
+  "str" | "float" | "bool" | "datetime" | "ref"
+  | "array" | "object" | "variant" | "list" | "map" | "none";
+
+DEFINE TYPE IF NOT EXISTS tag_value AS
+  string | float | bool | datetime | record
+  | array<string | float | bool | datetime | record>
+  | object;
 
 DEFINE TABLE IF NOT EXISTS tag_type SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS namespace ON tag_type TYPE string;
@@ -54,11 +67,15 @@ DEFINE TABLE IF NOT EXISTS entity_tag TYPE RELATION OUT tag_def ENFORCED SCHEMAF
 DEFINE FIELD IF NOT EXISTS key ON entity_tag TYPE string;
 DEFINE FIELD IF NOT EXISTS type_ref ON entity_tag TYPE any;
 DEFINE FIELD IF NOT EXISTS type_version ON entity_tag TYPE option<int> DEFAULT NONE;
-DEFINE FIELD IF NOT EXISTS value ON entity_tag TYPE any DEFAULT NONE;
-DEFINE FIELD IF NOT EXISTS value_kind ON entity_tag TYPE string;
+-- `| null` is explicit: option<T> accepts NONE but not a written NULL, and the
+-- tag API distinguishes an omitted value from an explicit null for option<T>.
+DEFINE FIELD OVERWRITE value ON entity_tag TYPE option<tag_value> | null DEFAULT NONE;
+DEFINE FIELD OVERWRITE value_kind ON entity_tag TYPE tag_kind;
 DEFINE FIELD IF NOT EXISTS value_str ON entity_tag TYPE option<string> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS value_float ON entity_tag TYPE option<float> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS value_bool ON entity_tag TYPE option<bool> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS value_time ON entity_tag TYPE option<datetime> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS value_ref ON entity_tag TYPE option<record> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS variant_case ON entity_tag TYPE option<string> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS created_at ON entity_tag TYPE datetime DEFAULT time::now();
 DEFINE FIELD IF NOT EXISTS updated_at ON entity_tag TYPE option<datetime> DEFAULT NONE;
@@ -69,6 +86,8 @@ DEFINE INDEX IF NOT EXISTS entity_tag_key ON entity_tag FIELDS key;
 DEFINE INDEX IF NOT EXISTS entity_tag_value_str ON entity_tag FIELDS key, value_str;
 DEFINE INDEX IF NOT EXISTS entity_tag_value_float ON entity_tag FIELDS key, value_float;
 DEFINE INDEX IF NOT EXISTS entity_tag_value_bool ON entity_tag FIELDS key, value_bool;
+DEFINE INDEX IF NOT EXISTS entity_tag_value_time ON entity_tag FIELDS key, value_time;
+DEFINE INDEX IF NOT EXISTS entity_tag_value_ref ON entity_tag FIELDS key, value_ref;
 DEFINE INDEX IF NOT EXISTS entity_tag_variant_case ON entity_tag FIELDS key, variant_case;
 
 DEFINE TABLE IF NOT EXISTS entity_interface TYPE RELATION OUT tag_interface ENFORCED SCHEMAFULL;

@@ -51,6 +51,7 @@ FRAMEWORK_FILES = [
     "44_api_services_history.surql",
     "45_api_services_tags.surql",
     "46_graphql_readonly.surql",
+    "47_type_ddl.surql",
     "50_api_routes.surql",
 ]
 

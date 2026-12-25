@@ -27,6 +27,8 @@ PASSWORD = os.environ.get("SURREAL_PASS", "root")
 NS = os.environ.get("SURREAL_NS", "ngac")
 DB = os.environ.get("SURREAL_DB", "main")
 
+SUPPORTED_TAG_PRIMITIVES = {"str", "float", "bool", "datetime", "record"}
+
 PASSED = 0
 FAILED = 0
 
@@ -153,10 +155,35 @@ def main() -> int:
           "ten immutable versioned tag types cover composites but exclude result", tag_types)
     primitive_refs = {str(d.get("type_ref")) for d in tag_definitions
                       if not str(d.get("type_ref", "")).startswith("tag_type:")}
-    check(len(tag_definitions) == 13 and primitive_refs == {"str", "float", "bool"},
-          "tag definitions use named types or only str/float/bool primitives", primitive_refs)
-    check(len(db_info.get("apis", {})) == 27,
-          "all 27 Custom API routes including typed tags are registered", sorted(db_info.get("apis", {})))
+    check(len(tag_definitions) == 13
+          and primitive_refs == {"str", "float", "bool"}
+          and all(r in SUPPORTED_TAG_PRIMITIVES or r.startswith("record<") for r in primitive_refs),
+          "tag definitions use named types or only supported tag primitives", primitive_refs)
+    check(len(db_info.get("apis", {})) == 30,
+          "all 30 Custom API routes including typed tags and native-type requests are registered",
+          sorted(db_info.get("apis", {})))
+
+    # --- named types for tag values and the DEFINE TYPE request queue ----------
+    type_definitions = db_info.get("types", {})
+    tag_value_type = type_definitions.get("tag_value", "")
+    check(tag_value_type.startswith("DEFINE TYPE tag_value AS")
+          and "datetime" in tag_value_type and "record" in tag_value_type,
+          "tag_value is a named type that accepts datetime and record scalars", tag_value_type)
+    check("DEFINE TYPE tag_kind AS" in type_definitions.get("tag_kind", ""),
+          "tag_kind is a named enum used by entity_tag.value_kind",
+          type_definitions.get("tag_kind"))
+    entity_tag_def = table_definitions.get("entity_tag", "")
+    entity_tag_fields = sql("(INFO FOR TABLE entity_tag).fields;")[0] or {}
+    check("SCHEMAFULL" in entity_tag_def
+          and "tag_value" in str(entity_tag_fields.get("value", ""))
+          and "value_time" in entity_tag_fields and "value_ref" in entity_tag_fields,
+          "entity_tag stores tag_value with datetime/record scalar projections",
+          {"table": entity_tag_def, "fields": sorted(entity_tag_fields)})
+    type_ddl_def = table_definitions.get("type_ddl", "")
+    type_ddl_events = sql("(INFO FOR TABLE tag_type).events;")[0] or {}
+    check("SCHEMAFULL" in type_ddl_def and "type_ddl_from_tag_type" in type_ddl_events,
+          "native type requests use a queued table fed by an enum tag_type event",
+          {"table": type_ddl_def, "events": sorted(type_ddl_events)})
 
     # --- GraphQL read-only surface ---------------------------------------------
     graphql_config = db_info.get("configs", {}).get("GraphQL", "")
