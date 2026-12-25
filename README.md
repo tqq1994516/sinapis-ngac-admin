@@ -112,7 +112,7 @@ flowchart TB
 │   ├── verify_extension.py         # ABI、显式提权、调用者隔离与注入验证
 │   ├── show_changes.py             # 运维侧读取 SHOW CHANGES
 │   └── graphql_test.py             # GraphQL 只读视图、行级权限与查询能力验证
-├── extensions/probe/               # WASM 源码、构建脚本与必需 .surli 归档
+├── extensions/probe/               # WASM 源码、锁文件与构建脚本；.surli 为忽略的本地输出
 ├── frontend/
 │   ├── src/lib/surreal-auth.ts     # 原生 signup/signin/续期/revoke/invalidate
 │   ├── src/lib/custom-api.ts       # 原生 Bearer JWT + Custom API client
@@ -151,8 +151,9 @@ flowchart TB
 ### 环境要求
 
 - SurrealDB **4.0.0**
-- Python 3.10+（安装/校验扩展归档需要 `zstandard==0.23.0`，其余脚本只使用标准库）
+- Python 3.10+（构建/安装/校验扩展归档需要 `zstandard==0.23.0`，其余脚本只使用标准库）
 - Node.js 22+（前端与 JS SDK smoke）
+- PowerShell 7、Rust stable + `wasm32-wasip2`、wasm-tools 1.264.0（从源码构建 `.surli`）
 
 ### 启动数据库并验证
 
@@ -163,8 +164,10 @@ surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.
   --log warn --deny-arbitrary-query record,guest `
   --allow-experimental surrealism --allow-net 127.0.0.1:18000
 
-# 终端 2：reset 会重建 namespace，因此先导入，再安装唯一 DDL 执行器
+# 终端 2：先从源码构建归档；reset 会重建 namespace，因此先导入，再安装扩展
 python -m pip install zstandard==0.23.0
+rustup target add wasm32-wasip2
+pwsh extensions\probe\build.ps1  # wasm-tools 不在 PATH 时传 -WasmTools <路径>
 python scripts\import_surql.py --reset
 python scripts\install_extension.py
 python scripts\validate_data.py
@@ -179,6 +182,8 @@ surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.
   --allow-experimental surrealism --allow-net 127.0.0.1:18000 &
 
 python -m pip install zstandard==0.23.0
+rustup target add wasm32-wasip2
+pwsh extensions/probe/build.ps1
 python scripts/import_surql.py --reset
 python scripts/install_extension.py
 python scripts/validate_data.py

@@ -16,23 +16,18 @@ RETURN ext::ngac_ddl::apply_type("tag_demo_status", "'draft' | 'done'");
 
 ## 构建
 
-要求 Rust、Cargo、`wasm32-wasip2` target、wasm-tools 与 Python `zstandard==0.23.0`。
+要求 PowerShell 7、Rust stable、`wasm32-wasip2` target、wasm-tools 1.264.0 与 Python `zstandard==0.23.0`。
 
 ```powershell
 python -m pip install zstandard==0.23.0
-pwsh -File .\build.ps1 -NoCargo -WasmTools <wasm-tools.exe路径>
+rustup target add wasm32-wasip2
+# wasm-tools 已在 PATH 时直接运行 build.ps1；否则用 -WasmTools 指定可执行文件。
+pwsh -File .\build.ps1 -WasmTools <wasm-tools路径>
 ```
 
-`-NoCargo` 复用已经构建好的 `target/wasm32-wasip2/release/ngac_ext_probe.wasm`。省略它时脚本执行 release 构建。流程包括组件化、组件层 `init` 导出剥离、wasm-tools validate、`.surli` 打包和归档检查。
+脚本执行 release 构建、组件层 `init` 导出剥离、wasm-tools validate、`.surli` 打包和归档检查。输出为 `dist/ngac_ext_probe.surli`，包版本 `1.1.0`，guest ABI `5`。
 
-当前随仓库交付的归档：
-
-- 路径：`dist/ngac_ext_probe.surli`
-- 版本：`1.1.0`
-- ABI：`5`
-- 归档 digest：`sha256:d46b5e781b2e9fbec16e0d33dde8c201125b4aa95b0c28ed0b018d19130a3d8e`
-
-digest 是 `MANIFEST` 规范 JSON 的 SHA-256，不是整个压缩文件的哈希。
+`target/`、`pkg/`、`dist/` 和中间 WASM/WAT 都是忽略的编译产物，不归 Git 管理。CI 与 Pages 从 `Cargo.lock` 锁定的源码依赖现场构建；每次构建会打印归档 digest，安装器也会从 `MANIFEST` 字节内容重新计算 SHA-256，而不是依赖仓库中的固定哈希或压缩文件哈希。
 
 ## 部署与最小权限
 

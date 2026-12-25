@@ -12,7 +12,7 @@
       * leaving the `init` export in place  ->  host refuses the component.
 
 .PARAMETER WasmTools
-    Path to wasm-tools.exe. Defaults to `wasm-tools` on PATH.
+    Path to the wasm-tools executable. Defaults to `wasm-tools` on PATH.
 
 .EXAMPLE
     pwsh extensions/probe/build.ps1 -WasmTools C:\tools\wasm-tools.exe
@@ -39,7 +39,7 @@ if (Test-Path (Join-Path $here "target")) {
 & rustup run stable cargo build --release --target wasm32-wasip2 --manifest-path $crate
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
-$artifact = Join-Path $here "target\wasm32-wasip2\release\ngac_ext_probe.wasm"
+$artifact = Join-Path $here "target/wasm32-wasip2/release/ngac_ext_probe.wasm"
 $wat = Join-Path $here "mod.wat"
 $staged = Join-Path $here "mod_stripped.wasm"
 
@@ -49,7 +49,7 @@ if ($LASTEXITCODE -ne 0) { throw "wasm-tools print failed" }
 python (Join-Path $here "strip_init.py") --wat $wat --wasm $staged --wasm-tools $WasmTools
 if ($LASTEXITCODE -ne 0) { throw "strip_init.py failed" }
 
-$stage = Join-Path $here "pkg\surrealism"
+$stage = Join-Path $here "pkg/surrealism"
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item $staged (Join-Path $stage "mod.wasm") -Force
 Copy-Item (Join-Path $here "package.toml") (Join-Path $stage "package.toml") -Force

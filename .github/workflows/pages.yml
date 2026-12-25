@@ -26,6 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       SURREAL_VERSION: "4.0.0"
+      WASM_TOOLS_VERSION: "1.264.0"
       SURREAL_URL: "http://127.0.0.1:18000"
       SURREAL_USER: "root"
       SURREAL_PASS: "root"
@@ -60,6 +61,25 @@ jobs:
 
       - name: Install archive inspection dependency
         run: python -m pip install zstandard==0.23.0
+
+      - name: Set up Rust and wasm-tools
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add wasm32-wasip2
+          curl -fsSL -o /tmp/wasm-tools.tgz \
+            "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VERSION}/wasm-tools-${WASM_TOOLS_VERSION}-x86_64-linux.tar.gz"
+          tar -xzf /tmp/wasm-tools.tgz -C /tmp
+          sudo install -m 0755 \
+            "/tmp/wasm-tools-${WASM_TOOLS_VERSION}-x86_64-linux/wasm-tools" \
+            /usr/local/bin/wasm-tools
+          rustc --version
+          wasm-tools --version
+
+      - name: Build the Surrealism extension from source
+        shell: pwsh
+        run: ./extensions/probe/build.ps1
 
       - name: Install SurrealDB ${{ env.SURREAL_VERSION }}
         run: |

@@ -549,7 +549,7 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 扩展运行构件的落地顺序是：
 
 1. 服务端带 `--allow-experimental surrealism` 启动，并用 `SURREAL_BUCKET_FOLDER_ALLOWLIST=<目录>` 放行 file bucket；回连目标同时由服务端 `--allow-net` 和 extension `CAPABILITIES.net` 授权。安装器按实际 URL 生成单一网络授权。
-2. 用 `wasm32-wasip2` 构建 guest。`extensions/probe/build.ps1` 完成编译、组件层 `init` 导出剥离、validate 和 `.surli` 打包；最终归档随仓库追踪，CI 不依赖本机临时构建产物。
+2. 用 `wasm32-wasip2` 构建 guest。`extensions/probe/build.ps1` 完成编译、组件层 `init` 导出剥离、validate 和 `.surli` 打包；`target/`、`pkg/`、`dist/` 均为忽略的本地产物。CI 与 Pages 使用 `Cargo.lock`、Rust stable 和固定版本 wasm-tools 从源码现场构建，不依赖开发者机器上的归档。
 3. `scripts/install_extension.py` 重算 `sha256(MANIFEST)`，以 `UNSIGNED` 开发模式定义 `ext::ngac_ddl`，并注入 ABI 5 表达式 BINDINGS。生产应使用签名归档、受控 secret 管理和供应链审查。
 4. 业务实例必须保持 `--deny-arbitrary-query record,guest`。GraphQL 只读验证实例不安装 DDL 扩展。
 
@@ -655,7 +655,7 @@ IF $denied != NONE { RETURN fn::http::error(403, "field_forbidden", "...", {fiel
 6. **自动生成 record key 不含连字符**：`rand::uuid::v7()` 的连字符会触发 SurrealDB record ID 反引号转义，因此资源 object 节点和默认节点 key 使用去掉 `-` 的 UUID。
 7. **多方法路由块语法**：`DEFINE API OVERWRITE '/path' FOR any PERMISSIONS FULL FOR get ... MIDDLEWARE ... PERMISSIONS FULL THEN { ... } FOR post ...;`。
 8. **服务端启动**：设置 `SURREAL_BUCKET_FOLDER_ALLOWLIST=<仓库>/extensions/probe/dist`，再执行 `surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root --log warn --deny-arbitrary-query record,guest --allow-experimental surrealism --allow-net 127.0.0.1:18000`。禁止 RECORD/GUEST 任意查询是数据库 EDITOR 代理实例的必要边界；Surrealism、bucket 和 loopback 网络是必需运行配置；`versioned=true` 是历史接口前提，`retention=90d` 是版本快照保留期。CI/Pages 使用相同的临时存储参数，但不保留 Action 结束后的数据。
-9. **扩展安装与 reset 顺序**：安装 `zstandard==0.23.0` 后运行 `python scripts/install_extension.py`。安装脚本重算 digest、创建数据库 EDITOR 和受保护凭据并定义 `ext::ngac_ddl`。使用 `import_surql.py --reset` 时必须先 reset 导入再安装扩展，因为 reset 会重建 namespace；扩展不可用时，DDL 请求返回失败并记录错误回执。
+9. **扩展构建、安装与 reset 顺序**：安装 `zstandard==0.23.0` 后运行 `pwsh extensions/probe/build.ps1` 从源码生成归档，再运行 `python scripts/install_extension.py`。安装脚本重算 digest、创建数据库 EDITOR 和受保护凭据并定义 `ext::ngac_ddl`。使用 `import_surql.py --reset` 时必须先 reset 导入再安装扩展，因为 reset 会重建 namespace；扩展不可用时，DDL 请求返回失败并记录错误回执。
 
 ## 10. 扩展指南
 
