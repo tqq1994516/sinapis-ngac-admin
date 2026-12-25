@@ -513,7 +513,7 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 | `SIGNIN` 子句里调函数执行 DDL | 登录整体失败：`The record access signin query failed`——**不能**放这里 |
 | `AUTHENTICATE` 子句里调函数执行 DDL | **成功**：加固预设（`--deny-arbitrary-query record,guest`）下 record 请求 `/sql` 得到 `403 The HTTP route 'sql' is forbidden`，同一次请求的 `AUTHENTICATE` 仍然把类型建了出来 |
 | refresh grant 是否重跑 `AUTHENTICATE` | **重跑**：root 先 `REMOVE TYPE`，再用 refresh token 换 access，类型被重建——`WITH REFRESH` 的续期同样触发落库 |
-| `DEFINE EXTENSION` 能否当提权点 | **不行**：4.0.0 发行版在解析期就报 `Surrealism extensions are not enabled`，`--allow-all --lazy-surrealism` 也不放行（二进制编译期未带 surrealism 特性） |
+| `DEFINE EXTENSION` 能否当提权点 | **门能开，权不会升**。① 解析门禁是**运行时能力**而非编译期特性：`--allow-experimental surrealism` 是**隐藏 flag**（`surreal start --help` 里看不到，`surrealdb/server/src/dbs/mod.rs:143`，等价环境变量 `SURREAL_CAPS_ALLOW_EXPERIMENTAL`），打开后启动日志出现 `allow_experimental=surrealism`，`DEFINE EXTENSION … DIGEST …` 立刻在 root 下成功（同一实例未开该 flag 时报 `Surrealism extensions are not enabled`）；stock 4.0.0 二进制里含 `wasmtime`/`cranelift` 符号，运行时确实编进去了。② 真要**调用**还要可加载的 `.surli` 归档（由 launcher CLI 的 `surreal ext build` 产出）落在 bucket 里，否则报 `The bucket 'probe' does not exist`。③ 关键：**`DEFINE EXTENSION` 本身是 owner 权限**，record 会话实测 `IAM error: Not enough permissions … resource "/ns:t/db:t/Module:\"\""`；被调用时 `Host::sql()` 走 `Context::new_child_with_capabilities(&self.ctx, …)`，即**调用者上下文的子上下文**（`enter_extension()` 只递增嵌套深度，`Capabilities` 只做交集收窄），所以扩展里执行 `DEFINE TYPE` 依旧按调用者判权 |
 
 也就是说 `AUTHENTICATE` 不在调用者能力集内求值，它是"库内 root"。三个操作细节：
 
@@ -557,7 +557,15 @@ curl -sS -X POST "$SURREAL_URL/sql" -u root:root \
 
 `type_ddl_from_tag_type` 事件在注册 `kind = "enum"` 的命名类型时自动登记一条候选（body 为按声明顺序排列的字符串字面量联合），这是"trigger 委派"唯一能真正完成的部分：事件只能写数据，不能建类型。超管审批后由 `AUTHENTICATE` 钩子自动落库，随后该枚举类型可被 `enum::values('name')` 读出、也可作为字段类型获得声明顺序排序。
 
-> 关于 `DEFINE TYPE` 能否改用 script / extension 提权：**4.0.0 不行**。`DEFINE EXTENSION / DEFINE MODULE` 在语法里存在但被硬门禁挡住（`Surrealism extensions are not enabled`，加 `--allow-scripting` 也不放行），`surreal module` 已迁到需要额外安装 launcher 的 `surreal ext`，且要上传 WASM 才能跑；4.0 也没有 `DEFINE TASK / TRIGGER / SCHEDULE / CRON`。`AUTHENTICATE` 子句是唯一"纯 SurQL、无需外部二进制"的提权执行点，因此被用作自动通道。
+> 关于 `DEFINE TYPE` 能否改用 script / extension：**能力（capability）和权限（authority）是两件事，扩展只能放宽前者。** 实测证据三条：`--allow-experimental surrealism`（隐藏 flag）打开后 root 可 `DEFINE EXTENSION`；同一语句在 record 会话下是 `IAM error … Module:""`；扩展函数体里的 `sql()` 以调用者上下文的子上下文执行。能力项（`queries / write / functions / net / scripting / memory / timeout`）只决定"允许它碰什么"，不决定"它是谁"。因此运行时建类型仍由 `AUTHENTICATE` 承担——它是唯一在调用者身份之外求值的纯 SurQL 执行点，不需要额外二进制、不需要上传 WASM、不需要 bucket。
+
+若要真的把扩展跑起来（例如做哈希、解析、外部模型推理这类在 SurQL 里写不动、又不想搬出库的计算），落地顺序是固定的五步：
+
+1. 服务端带 `--allow-experimental surrealism`（或 `SURREAL_CAPS_ALLOW_EXPERIMENTAL=surrealism`）启动；这一步只解决"能不能定义"。
+2. 装 `surreal` launcher CLI（`surreal module` 在 4.0 已迁出到 `surreal ext`），用 `surreal ext build` 把源码编成 `.surli`（4.0 换了 ABI，3.x 归档要重编）。
+3. 把归档放进某个 bucket（`DEFINE BUCKET`），`DEFINE EXTENSION ext::x FROM f"bucket:/x.surli" DIGEST "…" SIGNER …` 或 `UNSIGNED`；建议给 `DIGEST`，省掉定义期读归档。
+4. `CAPABILITIES { queries: true, write: true, net: […], functions: […], timeout: 2s }` 按需收紧——默认全关，写什么能力就开什么。
+5. 只允许 owner 定义扩展；业务侧调用它时它仍以调用者身份跑，**不要指望它绕过 NGAC 或执行 DDL**。本工程的 route/row/field 三层策略因此继续用 `fn::route::allow()` / `fn::row::visible()` / `fn::field::project*()` 这类 SurQL 函数实现——可审计、可版本化、能进 `CHANGEFEED`，这正是权限判定该待的地方。
 
 授权仍走 NGAC：`fn::ddl::can_request` 复用 `fn::authz::is_tenant_admin` / `is_group_admin` 与 `ctx.platform_admin`；`fn::ddl::visible` 决定列表可见范围，审批权限不再引入第二套 RBAC 表。
 
