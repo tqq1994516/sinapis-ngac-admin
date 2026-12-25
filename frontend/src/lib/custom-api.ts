@@ -89,6 +89,25 @@ async function request<T>(
   return payload as T;
 }
 
+export interface UiRouteManifest {
+  key: string;
+  label: string;
+  description?: string | null;
+  parent?: string | null;
+  sort?: number | null;
+}
+
+/**
+ * What the database says this caller is allowed to reach. The browser router
+ * renders from this list only: a screen the database did not grant simply does
+ * not exist, and a direct URL to it lands on the access-denied panel.
+ */
+export interface RouteManifest {
+  ui: UiRouteManifest[];
+  api: string[];
+  generated_at?: string;
+}
+
 export interface MeResponse {
   context: {
     user_id: string;
@@ -112,6 +131,42 @@ export interface MeResponse {
     node: string;
     created_at?: string;
   };
+  routes?: RouteManifest;
+}
+
+export interface RoutePolicyRow {
+  id: string;
+  key: string;
+  kind: "api" | "ui";
+  label?: string | null;
+  description?: string | null;
+  parent?: string | null;
+  sort?: number | null;
+  mode: string;
+  node?: string | null;
+  op?: string | null;
+  enabled: boolean;
+  updated_at?: string;
+}
+
+export interface RowScopeRow {
+  id: string;
+  table_name: string;
+  strategy: "ngac" | "tenant" | "all" | "none";
+  enabled: boolean;
+  note?: string | null;
+}
+
+export interface FieldPolicyRow {
+  id: string;
+  table_name: string;
+  field: string;
+  read_role: string;
+  read_action: "mask" | "hide";
+  write_role: string;
+  mask?: string | null;
+  enabled: boolean;
+  note?: string | null;
 }
 
 export interface ResourceItem {
@@ -187,4 +242,41 @@ export const customApi = {
 
   graph: (tenant = "") =>
     request<GraphResponse>(`/ngac/graph${tenant ? `?tenant=${encodeURIComponent(tenant)}` : ""}`),
+
+  // Route manifest for the client router: the database decides the screens.
+  routes: () => request<RouteManifest>("/auth/routes"),
+
+  routePolicies: () => request<{ total: number; policies: RoutePolicyRow[] }>("/admin/routes"),
+  upsertRoutePolicy: (input: {
+    key: string;
+    kind?: "api" | "ui";
+    label?: string;
+    mode?: string;
+    node?: string;
+    op?: string;
+    sort?: number;
+    enabled?: boolean;
+  }) => request<{ policy: RoutePolicyRow }>("/admin/routes", { method: "POST", body: input }),
+
+  rowScopes: () => request<{ total: number; scopes: RowScopeRow[] }>("/admin/scopes"),
+  upsertRowScope: (input: {
+    table_name: string;
+    strategy?: string;
+    enabled?: boolean;
+    note?: string;
+  }) => request<{ scope: RowScopeRow }>("/admin/scopes", { method: "POST", body: input }),
+
+  fieldPolicies: (table = "") =>
+    request<{ total: number; policies: FieldPolicyRow[] }>(
+      `/admin/fields${table ? `?table_name=${encodeURIComponent(table)}` : ""}`,
+    ),
+  upsertFieldPolicy: (input: {
+    table_name: string;
+    field: string;
+    read_role?: string;
+    read_action?: string;
+    write_role?: string;
+    mask?: string;
+    enabled?: boolean;
+  }) => request<{ policy: FieldPolicyRow }>("/admin/fields", { method: "POST", body: input }),
 };

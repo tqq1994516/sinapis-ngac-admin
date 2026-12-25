@@ -19,6 +19,7 @@
 │   ├── 20_ngac_core.surql          # NGAC 闭包、决策、explain 核心函数
 │   ├── 25_tag_core.surql           # 标签 Schema/递归值校验、权限与 selector
 │   ├── 30_auth_authz.surql         # RECORD access、$auth middleware、权限辅助
+│   ├── 34_policy.surql             # 路由 / 行 / 字段三层策略表与库内校验函数
 │   ├── 40_api_services_auth.surql  # 原生身份查询 /auth/me
 │   ├── 41_api_services_ngac.surql  # check / explain / graph、节点与策略边 CRUD
 │   ├── 42_api_services_resources.surql # 资源 CRUD + BM25 检索
@@ -27,7 +28,8 @@
 │   ├── 45_api_services_tags.surql  # 标签注册、写入、接口与 selector API
 │   ├── 46_graphql_readonly.surql   # GraphQL 只读视图与 $auth 派生上下文
 │   ├── 47_type_ddl.surql          # 原生类型（DEFINE TYPE）请求队列
-│   └── 50_api_routes.surql         # 31 条 DEFINE API 路由
+│   ├── 50_api_routes.surql         # 35 条 DEFINE API 路由（方法级 PERMISSIONS 钩子）
+│   └── 51_api_policy_routes.surql  # /auth/routes 清单 + /admin/routes|scopes|fields 配置
 ├── example/seed/                   # 样例组织、策略、资源与 40_typed_tags.surql
 ├── scripts/
 │   ├── import_surql.py             # 按顺序导入，支持 --reset
@@ -39,7 +41,10 @@
 ├── frontend/
 │   ├── src/lib/surreal-auth.ts     # 原生 signup/signin/续期/revoke/invalidate
 │   ├── src/lib/custom-api.ts       # 原生 Bearer JWT + Custom API client
+│   ├── src/lib/route-policy.ts     # 从 /auth/routes 读取数据库裁剪后的屏幕清单
+│   ├── src/components/RouteGuard.tsx # RequireRoute（路由级）与 PolicyGate（区块级）
 │   ├── src/pages/HomePage/         # 资源、NGAC 检查、审计与图页面
+│   ├── src/pages/PolicyPage/       # 路由 / 行 / 字段策略控制台（仅 ui:policy-admin）
 │   └── scripts/sdk-smoke.mjs       # 真实 WITH REFRESH 与封装登出验证
 └── .github/workflows/
     ├── ci.yml                      # 启动、导入、数据校验、E2E、前端构建、SDK smoke 与 GraphQL 作业
@@ -51,6 +56,8 @@
 - **单一原生认证**：`DEFINE ACCESS app_user ON DATABASE TYPE RECORD ... WITH REFRESH`；JS SDK 负责注册、登录、token 恢复与续期、`revoke()` 和 `invalidate()`。
 - **Custom API 只处理业务**：所有受保护请求使用 `Authorization: Bearer <原生JWT>`，middleware 只信任 `$auth`。
 - **无自定义认证接口**：不存在 `/auth/login`、`/auth/refresh`、`/auth/logout`；`X-Access-Token` 与 `Authorization: Token` 不是回退路径。
+- **数据驱动的三层策略**：`route_policy`（`api:<method>:<path>` / `ui:<screen>`，mode 可为 authenticated / platform / tenant_admin / group_admin / ngac / never）由 `DEFINE API ... FOR <method> PERMISSIONS WHERE fn::route::allow('<key>')` 在每个方法上执裁；`row_scope`（ngac / tenant / all / none）决定服务函数的行范围；`field_policy`（read_role + mask/hide、write_role=none → `403 field_forbidden`）决定列掩码与可写性。三者都是表数据，改一行即生效，无需重启或部署。
+- **前端零硬编码路由**：`GET /auth/routes` 返回数据库为当前调用者裁剪出的屏幕清单，前端 `RequireRoute` / `PolicyGate` 只渲染清单里的页面与区块，直接输入 URL 也会落到「无权限」面板；导航项同样来自清单。
 - **NGAC 鉴权**：PC / UA / OA / object 节点与 ASSIGN / ASSOC / PROHIBIT 三类边；支持永久和有限期授权/禁止。
 - **类型化标签**：支持 record、variant、enum、flags、union、list、option、tuple、map、alias；基础标量是 `str / float / bool / datetime / record / range<min,max>`（range 是带上下界的数值），明确不支持 `result`；标签值固定命名类型版本，接口可填默认值，selector 逐条执行实体读权限过滤。
 - **图执行优化**：资源治理使用无属性 `LIGHTWEIGHT govern`；`node` 配置 `INLINE EDGES 128 INLINE REFERENCES 64`，图遍历与 `<~` 反查可命中内联缓存，超容量自动回退索引。
@@ -211,14 +218,18 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 - 4.0.0 的 `FUNCTIONS INCLUDE` 不会把 `fn::*` 投影成字段（仅有函数时 Schema 生成直接失败），因此只读能力用视图表达，而不是函数白名单。
 - 行级谓词按行求值，每行都会重建一次上下文；大结果集请配合 `where` / `limit` / 游标分页使用。
 
-## API 概览（31 条 `DEFINE API` 路由）
+## API 概览（35 条 `DEFINE API` 路由）
 
-除 `GET /health` 外，以下路由都要求原生 Bearer JWT。
+除 `GET /health` 外，以下路由都要求原生 Bearer JWT；每个方法都带 `PERMISSIONS WHERE fn::route::allow('<key>')` 钩子，先在路由层裁决，再进 middleware 与服务函数。
 
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /health` | 公开健康检查 |
-| `GET /auth/me` | 当前原生用户、租户、集团与 NGAC 上下文 |
+| `GET /auth/me` | 当前原生用户、租户、集团与 NGAC 上下文（含 `routes` 屏幕清单） |
+| `GET /auth/routes` | 当前调用者可访问的 UI / API 清单，前端路由据此渲染 |
+| `GET /admin/routes`、`POST /admin/routes` | 路由策略列表 / upsert（仅平台超管） |
+| `GET /admin/scopes`、`POST /admin/scopes` | 行范围策略列表 / upsert（仅平台超管） |
+| `GET /admin/fields`、`POST /admin/fields` | 字段策略列表 / upsert（仅平台超管） |
 | `POST /ngac/check` | 单个操作决策 |
 | `POST /ngac/explain` | 决策、阻塞点与活跃/过期证据 |
 | `GET /ngac/graph` | 全量 / 集团 / 租户 NGAC 图 |
@@ -249,8 +260,8 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 ## 测试与 CI
 
 - `python scripts/import_surql.py [--reset]`：按 schema → tag schema/events → NGAC/tag core → auth → services → routes → seed 顺序导入，每条都是可重复执行的当前状态。
-- `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生认证边界和标签类型/值，并对 6 条热点权限查询断言命中声明索引（不得退化为 `TableScan`）。
-- `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照，以及标签递归校验、日期/引用标量、默认值、接口、selector、原生类型请求队列和权限隔离。
+- `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生认证边界和标签类型/值，断言 35 条路由且**每条方法都被 `fn::route::allow()` 钩住**，并对 6 条热点权限查询断言命中声明索引（不得退化为 `TableScan`）。
+- `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照、标签递归校验、日期/引用标量、默认值、接口、selector、原生类型请求队列和权限隔离，以及**三层策略的库内执裁**（清单因用户而异、`mode=ngac` 走图、匿名 401 而非 403、成员 403、路由开关即时生效、字段掩码/隐藏随角色变化、写守卫返回 `field_forbidden`、行范围策略切换）。
 - `python scripts/apply_types.py [--dry-run] [--batch]`：用 **root 会话**触发库内 applier，把已批准的 `manual` `DEFINE TYPE` 请求落库——语句由 `fn::ddl::render()` 生成、由 `eval::surql()` 在库内执行，脚本只负责逐行驱动；record 用户调不动（`IAM error`）。`tag_type` 自动登记的枚举请求不依赖这一步，由 `AUTHENTICATE` 钩子自动落库。
 - `python scripts/validate_types.py`：校验队列与类型注册表一致（无滞留 approved、applied 都有对应类型、每条 applied 记录了自己执行的 `DEFINE TYPE OVERWRITE ...` 语句、库内 applier 函数齐全、access 的 `AUTHENTICATE` 钩子在位且自动落库的只有机器生成的顺序枚举、`tag_value`/`tag_kind` 覆盖新标量）。
 - `python scripts/validate_changes.py`：校验 7 张审计表的 `CHANGEFEED 90d INCLUDE ORIGINAL`、样例写入确实进入变更流，并用一次性探针表验证「更新记录旧值 JSON Patch、删除保留整行」语义。

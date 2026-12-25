@@ -27,7 +27,7 @@ DEFINE API OVERWRITE '/health'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json')
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/health')
     THEN {
       {
         status: 200,
@@ -43,7 +43,7 @@ DEFINE API OVERWRITE '/auth/me'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/auth/me')
     THEN {
       fn::api::auth_me($request)
     };
@@ -56,7 +56,7 @@ DEFINE API OVERWRITE '/ngac/check'
   PERMISSIONS FULL
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/ngac/check')
     THEN {
       fn::api::ngac_check($request)
     };
@@ -66,7 +66,7 @@ DEFINE API OVERWRITE '/ngac/explain'
   PERMISSIONS FULL
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/ngac/explain')
     THEN {
       fn::api::ngac_explain($request)
     };
@@ -76,7 +76,7 @@ DEFINE API OVERWRITE '/ngac/graph'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/ngac/graph')
     THEN {
       fn::api::ngac_graph($request)
     };
@@ -89,13 +89,13 @@ DEFINE API OVERWRITE '/ngac/nodes'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/ngac/nodes')
     THEN {
       fn::api::node_list($request)
     }
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/ngac/nodes')
     THEN {
       fn::api::node_create($request)
     };
@@ -105,19 +105,19 @@ DEFINE API OVERWRITE '/ngac/nodes/:id'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/ngac/nodes/:id')
     THEN {
       fn::api::node_get($request)
     }
   FOR patch
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:patch:/ngac/nodes/:id')
     THEN {
       fn::api::node_update($request)
     }
   FOR delete
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:delete:/ngac/nodes/:id')
     THEN {
       fn::api::node_delete($request)
     };
@@ -130,7 +130,7 @@ DEFINE API OVERWRITE '/ngac/assign'
   PERMISSIONS FULL
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/ngac/assign')
     THEN {
       fn::api::assign_create($request)
     };
@@ -140,7 +140,7 @@ DEFINE API OVERWRITE '/ngac/assign/:id'
   PERMISSIONS FULL
   FOR delete
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:delete:/ngac/assign/:id')
     THEN {
       fn::api::assign_delete($request)
     };
@@ -153,7 +153,7 @@ DEFINE API OVERWRITE '/ngac/assoc'
   PERMISSIONS FULL
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/ngac/assoc')
     THEN {
       fn::api::assoc_create($request)
     };
@@ -163,7 +163,7 @@ DEFINE API OVERWRITE '/ngac/assoc/:id'
   PERMISSIONS FULL
   FOR delete
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:delete:/ngac/assoc/:id')
     THEN {
       fn::api::assoc_delete($request)
     };
@@ -176,7 +176,7 @@ DEFINE API OVERWRITE '/ngac/prohibit'
   PERMISSIONS FULL
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/ngac/prohibit')
     THEN {
       fn::api::prohibit_create($request)
     };
@@ -186,7 +186,7 @@ DEFINE API OVERWRITE '/ngac/prohibit/:id'
   PERMISSIONS FULL
   FOR delete
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:delete:/ngac/prohibit/:id')
     THEN {
       fn::api::prohibit_delete($request)
     };
@@ -199,7 +199,7 @@ DEFINE API OVERWRITE '/history/:table/:id'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/history/:table/:id')
     THEN {
       fn::api::history($request)
     };
@@ -212,13 +212,13 @@ DEFINE API OVERWRITE '/resources'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/resources')
     THEN {
       fn::api::resource_list($request)
     }
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/resources')
     THEN {
       fn::api::resource_create($request)
     };
@@ -228,7 +228,7 @@ DEFINE API OVERWRITE '/search'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/search')
     THEN {
       fn::api::search($request)
     };
@@ -238,19 +238,19 @@ DEFINE API OVERWRITE '/resources/:id'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/resources/:id')
     THEN {
       fn::api::resource_get($request)
     }
   FOR patch
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:patch:/resources/:id')
     THEN {
       fn::api::resource_update($request)
     }
   FOR delete
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:delete:/resources/:id')
     THEN {
       fn::api::resource_delete($request)
     };
@@ -263,13 +263,13 @@ DEFINE API OVERWRITE '/tags/types'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/tags/types')
     THEN {
       fn::api::tag_type_list($request)
     }
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/tags/types')
     THEN {
       fn::api::tag_type_create($request)
     };
@@ -279,13 +279,13 @@ DEFINE API OVERWRITE '/tags/definitions'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/tags/definitions')
     THEN {
       fn::api::tag_def_list($request)
     }
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/tags/definitions')
     THEN {
       fn::api::tag_def_create($request)
     };
@@ -295,13 +295,13 @@ DEFINE API OVERWRITE '/tags/interfaces'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/tags/interfaces')
     THEN {
       fn::api::tag_interface_list($request)
     }
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/tags/interfaces')
     THEN {
       fn::api::tag_interface_create($request)
     };
@@ -311,7 +311,7 @@ DEFINE API OVERWRITE '/tags/entity/:table/:id'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/tags/entity/:table/:id')
     THEN {
       fn::api::tag_entity_get($request)
     };
@@ -321,13 +321,13 @@ DEFINE API OVERWRITE '/tags/entity/:table/:id/:key'
   PERMISSIONS FULL
   FOR put
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:put:/tags/entity/:table/:id/:key')
     THEN {
       fn::api::tag_entity_put($request)
     }
   FOR delete
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:delete:/tags/entity/:table/:id/:key')
     THEN {
       fn::api::tag_entity_delete($request)
     };
@@ -337,7 +337,7 @@ DEFINE API OVERWRITE '/tags/entity/:table/:id/interface'
   PERMISSIONS FULL
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/tags/entity/:table/:id/interface')
     THEN {
       fn::api::tag_interface_attach($request)
     };
@@ -347,7 +347,7 @@ DEFINE API OVERWRITE '/tags/entity/:table/:id/interface/:interface'
   PERMISSIONS FULL
   FOR delete
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:delete:/tags/entity/:table/:id/interface/:interface')
     THEN {
       fn::api::tag_interface_detach($request)
     };
@@ -357,7 +357,7 @@ DEFINE API OVERWRITE '/tags/query'
   PERMISSIONS FULL
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/tags/query')
     THEN {
       fn::api::tag_query($request)
     };
@@ -370,7 +370,7 @@ DEFINE API OVERWRITE '/admin/groups'
   PERMISSIONS FULL
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/admin/groups')
     THEN {
       fn::api::group_create($request)
     };
@@ -380,13 +380,13 @@ DEFINE API OVERWRITE '/admin/tenants'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/admin/tenants')
     THEN {
       fn::api::tenant_list($request)
     }
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/admin/tenants')
     THEN {
       fn::api::tenant_create($request)
     };
@@ -396,7 +396,7 @@ DEFINE API OVERWRITE '/admin/users'
   PERMISSIONS FULL
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/admin/users')
     THEN {
       fn::api::user_create($request)
     };
@@ -412,13 +412,13 @@ DEFINE API OVERWRITE '/admin/types/requests'
   PERMISSIONS FULL
   FOR get
     MIDDLEWARE api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:get:/admin/types/requests')
     THEN {
       fn::ddl::list($request.context.ctx, IF type::is_string($request.query.status) { string::trim($request.query.status) } ELSE { "" })
     }
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/admin/types/requests')
     THEN {
       fn::ddl::request($request.context.ctx, $request.body)
     };
@@ -428,7 +428,7 @@ DEFINE API OVERWRITE '/admin/types/requests/:id/approve'
   PERMISSIONS FULL
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/admin/types/requests/:id/approve')
     THEN {
       fn::ddl::decide($request.context.ctx, $request.params.id, "approve", $request.body.note)
     };
@@ -438,7 +438,7 @@ DEFINE API OVERWRITE '/admin/types/requests/:id/reject'
   PERMISSIONS FULL
   FOR post
     MIDDLEWARE api::req::body('json'), api::res::body('json'), fn::mw::auth()
-    PERMISSIONS FULL
+    PERMISSIONS WHERE fn::route::allow('api:post:/admin/types/requests/:id/reject')
     THEN {
       fn::ddl::decide($request.context.ctx, $request.params.id, "reject", $request.body.note)
     };

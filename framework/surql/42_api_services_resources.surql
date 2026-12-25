@@ -80,6 +80,13 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_create($req: object) -> object {
     "document"
   };
 
+  LET $forbidden_fields = fn::field::guard_write($ctx, "resource", $body);
+  IF array::len($forbidden_fields) > 0 {
+    RETURN fn::http::error(403, "field_forbidden", "Fields you may not write were rejected", {
+      fields: $forbidden_fields
+    });
+  };
+
   LET $oa_node = fn::node::resolve($body.oa);
   IF $oa_node = NONE {
     RETURN fn::http::error(404, "node_not_found", "Governing OA node was not found", { field: "oa" });
@@ -188,9 +195,12 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_list($req: object) -> object {
     RETURN fn::http::error(403, "forbidden", "No tenant or group scope is available", {});
   };
 
-  LET $visible = array::filter($candidates, |$r| fn::resource::can_read($ctx.user_node, $r.node));
+  LET $visible = array::filter($candidates, |$r| fn::row::visible($ctx, "resource", $r));
   LET $filtered = IF $kind = "" { $visible } ELSE { array::filter($visible, |$r| $r.kind = $kind) };
-  RETURN fn::http::ok(200, { count: array::len($filtered), resources: $filtered });
+  RETURN fn::http::ok(200, {
+    count: array::len($filtered),
+    resources: fn::field::project_all($ctx, "resource", $filtered)
+  });
 };
 
 -- Full-text search over resource title/content (BM25 through the ngac_text
@@ -276,8 +286,8 @@ DEFINE FUNCTION OVERWRITE fn::api::search($req: object) -> object {
   -- afterwards in SurrealQL would score every document in the database.
   LET $hits = fn::search::hits($raw_q, $tenant, $ctx.group_id, $ctx.platform_admin, $limit);
 
-  LET $visible = array::filter($hits, |$r| fn::resource::can_read($ctx.user_node, $r.node));
-  LET $results = array::map($visible, |$r| {
+  LET $visible = array::filter($hits, |$r| fn::row::visible($ctx, "resource", $r));
+  LET $results = array::map($visible, |$r| fn::field::project($ctx, "resource", {
     id: $r.id,
     title: $r.title,
     kind: $r.kind,
@@ -286,7 +296,7 @@ DEFINE FUNCTION OVERWRITE fn::api::search($req: object) -> object {
     node: $r.node,
     score: $r.score,
     content: $r.content
-  });
+  }));
   RETURN fn::http::ok(200, { query: $raw_q, count: array::len($results), results: $results });
 };
 
@@ -297,13 +307,13 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_get($req: object) -> object {
     RETURN fn::http::error(404, "resource_not_found", "Resource was not found", {});
   };
   LET $res = SELECT * FROM ONLY $res_id;
-  IF !fn::resource::can_read($ctx.user_node, $res.node) {
+  IF !fn::row::visible($ctx, "resource", $res) {
     LET $d = fn::ngac::check($ctx.user_node, $res.node, "read");
     RETURN fn::http::error(403, "forbidden", "You do not have read access to this resource", {
       reason: $d.reason
     });
   };
-  RETURN fn::http::ok(200, $res);
+  RETURN fn::http::ok(200, fn::field::project($ctx, "resource", $res));
 };
 
 DEFINE FUNCTION OVERWRITE fn::api::resource_update($req: object) -> object {
@@ -321,6 +331,12 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_update($req: object) -> object {
     LET $d = fn::ngac::check($ctx.user_node, $res.node, "write");
     RETURN fn::http::error(403, "forbidden", "You do not have write access to this resource", {
       reason: $d.reason
+    });
+  };
+  LET $forbidden_fields = fn::field::guard_write($ctx, "resource", $body);
+  IF array::len($forbidden_fields) > 0 {
+    RETURN fn::http::error(403, "field_forbidden", "Fields you may not write were rejected", {
+      fields: $forbidden_fields
     });
   };
   IF $body.title != NONE AND (!type::is_string($body.title) OR string::trim($body.title) = "") {
@@ -342,7 +358,7 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_update($req: object) -> object {
     kind = $rkind,
     updated_at = time::now();
   -- resource_sync_node updates the object-node projection automatically.
-  RETURN fn::http::ok(200, fn::util::one($updated));
+  RETURN fn::http::ok(200, fn::field::project($ctx, "resource", fn::util::one($updated)));
 };
 
 DEFINE FUNCTION OVERWRITE fn::api::resource_delete($req: object) -> object {

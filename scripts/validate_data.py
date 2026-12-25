@@ -188,9 +188,13 @@ def main() -> int:
           and primitive_refs == {"str", "float", "bool"}
           and all(r in SUPPORTED_TAG_PRIMITIVES or r.startswith("record<") for r in primitive_refs),
           "tag definitions use named types or only supported tag primitives", primitive_refs)
-    check(len(db_info.get("apis", {})) == 31,
-          "all 31 Custom API routes including search, typed tags and native-type requests are registered",
-          sorted(db_info.get("apis", {})))
+    apis = db_info.get("apis", {})
+    check(len(apis) == 35 and {"/auth/routes", "/admin/routes", "/admin/scopes", "/admin/fields"} <= set(apis),
+          "all 35 Custom API routes including policy manifests and configuration are registered",
+          sorted(apis))
+    check(all("fn::route::allow(" in str(definition) for definition in apis.values()),
+          "every Custom API route is gated by a fn::route::allow() permission hook",
+          [path for path, definition in apis.items() if "fn::route::allow(" not in str(definition)])
 
     # --- full-text search projection and change feed ---------------------------
     resource_definition = str(db_info.get("tables", {}).get("resource", ""))

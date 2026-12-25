@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   CheckCircle2,
-  Database,
   FileText,
   KeyRound,
   LoaderCircle,
@@ -11,7 +10,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Server,
   ShieldCheck,
   Trash2,
   UserPlus,
@@ -26,8 +24,8 @@ import {
   signIn,
   signUp,
   subscribeTokens,
-  surrealConfig,
 } from "@/lib/surreal-auth";
+import { PolicyGate } from "@/components/RouteGuard";
 import {
   ApiError,
   customApi,
@@ -312,33 +310,8 @@ export default function HomePage() {
   const graphCounts = graph?.counts;
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-800">
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-7xl flex-col gap-4 px-5 py-5 sm:px-8 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex items-center gap-3">
-            <div className="rounded-xl bg-slate-900 p-2.5 text-teal-300">
-              <Database size={24} />
-            </div>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h1 className="text-xl font-bold tracking-tight text-slate-950">SurrealDB NGAC Console</h1>
-                <span className="rounded-full bg-teal-50 px-2.5 py-1 text-xs font-medium text-teal-700">4.0 native auth</span>
-              </div>
-              <p className="mt-1 text-sm text-slate-500">JS SDK 只负责认证，业务数据全部经过 Custom API</p>
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 px-3 py-1.5">
-              <Server size={14} /> {surrealConfig.httpOrigin}
-            </span>
-            <span className="rounded-full border border-slate-200 px-3 py-1.5">
-              {surrealConfig.namespace}/{surrealConfig.database} · {surrealConfig.access}
-            </span>
-          </div>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-7xl space-y-6 px-5 py-6 sm:px-8">
+    <div className="space-y-6">
+      <main className="space-y-6">
         {error && (
           <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
             <XCircle className="mt-0.5 shrink-0" size={17} /> <span>{error}</span>
@@ -532,6 +505,7 @@ export default function HomePage() {
             </section>
 
             <div className="grid gap-6 xl:grid-cols-2">
+              <PolicyGate policy="ui:resources">
               <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
                 <SectionTitle
                   icon={<FileText size={20} />}
@@ -587,7 +561,9 @@ export default function HomePage() {
                   </button>
                 </form>
               </section>
+              </PolicyGate>
 
+              <PolicyGate policy="ui:ngac-check">
               <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
                 <SectionTitle
                   icon={<ShieldCheck size={20} />}
@@ -661,9 +637,20 @@ export default function HomePage() {
                   </div>
                 )}
               </section>
+              </PolicyGate>
             </div>
 
             <div className="grid gap-6 lg:grid-cols-[0.85fr_1.15fr]">
+              <PolicyGate
+                policy="ui:ngac-graph"
+                fallback={
+                  <section className="rounded-2xl border border-dashed border-slate-300 bg-white p-6 text-sm leading-6 text-slate-500">
+                    <strong className="block font-semibold text-slate-700">NGAC 全图审计未开放</strong>
+                    数据库返回的屏幕清单里没有 <span className="font-mono text-xs">ui:ngac-graph</span>。
+                    改一行 <span className="font-mono text-xs">route_policy</span> 就能打开，无需重新部署。
+                  </section>
+                }
+              >
               <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
                 <SectionTitle
                   icon={<Network size={20} />}
@@ -694,6 +681,7 @@ export default function HomePage() {
                 )}
                 <p className="mt-5 text-xs leading-5 text-slate-500">完整节点和边数据保留在右侧响应面板。普通成员不能调用图审计，管理接口也不会绕过 NGAC。</p>
               </section>
+              </PolicyGate>
 
               <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
                 <div className="mb-4 flex items-center justify-between">

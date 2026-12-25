@@ -148,6 +148,13 @@ jobs:
         working-directory: frontend
         run: npm run build:pages
 
+      # The SPA now has a second real route (/policy). GitHub Pages answers an
+      # unknown path with 404.html, so serving index.html there keeps deep links
+      # working while the in-app guard still decides access.
+      - name: Add SPA fallback for deep links
+        working-directory: frontend
+        run: cp dist/pages/index.html dist/pages/404.html
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:

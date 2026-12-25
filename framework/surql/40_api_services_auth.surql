@@ -9,6 +9,7 @@ DEFINE FUNCTION OVERWRITE fn::api::auth_me($req: object) -> object {
     FROM ONLY $ctx.user_id;
   RETURN fn::http::ok(200, {
     context: $ctx,
-    user: $user
+    user: fn::field::project($ctx, "app_user", $user),
+    routes: fn::route::manifest($ctx)
   });
 };

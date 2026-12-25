@@ -125,7 +125,7 @@ group:nova（Nova Group）
 
 ## 5. 实际操作（curl 示例）
 
-启动服务并导入数据后（见第 6 节），所有业务请求前缀为：
+启动服务并导入数据后（见第 7 节），所有业务请求前缀为：
 
 ```text
 http://127.0.0.1:18000/api/ngac/main
@@ -574,9 +574,96 @@ curl -sS -X POST "$ORIGIN/sql" -u root:root -H "Surreal-NS: ngac" -H "Surreal-DB
 
 `INCLUDE ORIGINAL` 才会保留旧值：更新记录形如 `{current: {...}, update: [{op: "replace", path: "/n", value: <旧值>}]}`，删除记录形如 `{delete: {id, original: {删前整行}}}`。业务侧时间线仍读 `GET /history/:table/:id`，因为只有 `change_event` 知道 actor / tenant / group。
 
-## 6. 本地运行与验证
+## 6. 三层策略演示：路由 / 行 / 字段
 
-### 6.1 启动 SurrealDB 4.0.0
+样例把「页面能不能打开、哪些行能看见、哪些列能读能写」全部写成表数据（`example/seed/50_policy.surql`，13 条语句），校验在库内完成，下面都是实测结果。
+
+### 6.1 种子策略
+
+| 类型 | key / 目标 | 配置 |
+| --- | --- | --- |
+| UI | `ui:identity` | `mode=authenticated`，`sort=10` |
+| UI | `ui:resources` | `mode=authenticated`，`sort=20` |
+| UI | `ui:ngac-check` | `mode=authenticated`，`sort=30` |
+| UI | `ui:ngac-graph` | `mode=ngac`，`node=node:oa_acme_root`，`op=read`，`sort=40` |
+| UI | `ui:policy-admin` | `mode=platform`，`sort=90` |
+| API | `/admin/routes`、`/admin/scopes`、`/admin/fields` 的 GET/POST | 6 条全部 `mode=platform` |
+| 行 | `row_scope:resource` | `strategy=ngac` |
+| 字段 | `field_policy:app_user.password_hash` | `read_role=platform` + `hide`，`write_role=none` |
+
+注意 `ui:ngac-graph` 没有写「租户管理员可见」，而是写「能 `read` `oa_acme_root` 才可见」——判断权交回图，所以将来加一个能读该 OA 的 UA 时不需要改策略。
+
+### 6.2 同一份代码，清单因人而异
+
+```bash
+ORIGIN=http://127.0.0.1:18000
+BASE=$ORIGIN/api/ngac/main
+su=$(curl -sS -X POST $ORIGIN/signin -H 'Content-Type: application/json' \
+  -d '{"ns":"ngac","db":"main","ac":"app_user","username":"superadmin","password":"SuperAdmin#123"}' \
+  | python -c 'import json,sys;print(json.load(sys.stdin)["token"]["access"])')
+
+curl -sS "$BASE/auth/routes" -H "Authorization: Bearer $su"
+```
+
+| 账号 | `ui` 清单 | `api` 清单 |
+| --- | --- | --- |
+| `superadmin` | 5 个（含 `ui:policy-admin`、`ui:ngac-graph`） | 6 个 `/admin/*` |
+| `carol`（租户管理员） | 4 个（含 `ui:ngac-graph`，无 `ui:policy-admin`） | 0 个 |
+| `alice`（成员 + 财务） | 3 个（identity / resources / ngac-check） | 0 个 |
+
+`alice` 少了 `ui:ngac-graph` 不是因为角色名，而是她的 UA 在本样例中没有 `read` `oa_acme_root` 的路径。
+
+### 6.3 关掉一个页面（不删代码、不重新部署）
+
+```bash
+# 先把 ui:ngac-check 下线，alice 的清单立刻少一项
+curl -sS -X POST "$BASE/admin/routes" -H "Authorization: Bearer $su" -H 'Content-Type: application/json' \
+  -d '{"key":"ui:ngac-check","mode":"never"}'
+
+# 再打开
+curl -sS -X POST "$BASE/admin/routes" -H "Authorization: Bearer $su" -H 'Content-Type: application/json' \
+  -d '{"key":"ui:ngac-check","kind":"ui","label":"NGAC 权限诊断","mode":"authenticated","sort":30}'
+```
+
+同一时刻，`alice` 调 `GET /admin/routes` 得到 `403`（路由钩子在她进入服务函数之前就拒绝），`GET /auth/routes` 得到 `200`，匿名调 `GET /auth/routes` 得到 `401`（钩子对 `$auth = NONE` 放行，401 由 middleware 给）。
+
+### 6.4 列掩码与写守卫
+
+```bash
+# 成员只看到掩码，租户管理员仍看真实内容
+curl -sS -X POST "$BASE/admin/fields" -H "Authorization: Bearer $su" -H 'Content-Type: application/json' \
+  -d '{"table_name":"resource","field":"content","read_role":"tenant_admin","read_action":"mask","mask":"[restricted]"}'
+
+# 某列对所有人都只读：写入直接 403，而不是悄悄丢弃
+curl -sS -X POST "$BASE/admin/fields" -H "Authorization: Bearer $su" -H 'Content-Type: application/json' \
+  -d '{"table_name":"resource","field":"title","read_role":"public","write_role":"none","mask":"***"}'
+
+curl -sS -X PATCH "$BASE/resources/res_acme_handbook" -H "Authorization: Bearer $ca" \
+  -H 'Content-Type: application/json' -d '{"title":"hijacked"}'
+# → {"ok":false,"error":{"code":"field_forbidden",...}}，行内容保持不变
+```
+
+注意更新走 `PATCH /resources/:id`（`FOR patch`），不是 `PUT`。
+
+### 6.5 行范围是一个开关
+
+```bash
+curl -sS -X POST "$BASE/admin/scopes" -H "Authorization: Bearer $su" -H 'Content-Type: application/json' \
+  -d '{"table_name":"resource","strategy":"none"}'      # 成员 GET /resources → count 0
+curl -sS -X POST "$BASE/admin/scopes" -H "Authorization: Bearer $su" -H 'Content-Type: application/json' \
+  -d '{"table_name":"resource","strategy":"ngac"}'      # 恢复逐行过图
+```
+
+### 6.6 前端表现
+
+- 导航项来自 `/auth/routes`：`alice` 看不到「策略配置」入口；`superadmin` 登录后立即出现。
+- 直接输入 `http://localhost:5173/policy`：`alice` 看到「当前账号没有这个页面的授权」面板，`superadmin` 看到三张策略表。
+- 控制台里取消 `ui:ngac-check` 的「启用」后，`alice` 的清单立刻变成 2 项；重新勾选恢复 3 项（浏览器实测）。
+- HomePage 的「NGAC 全图审计」区块由 `PolicyGate` 守卫，未授权时显示提示卡而不是空白。
+
+## 7. 本地运行与验证
+
+### 7.1 启动 SurrealDB 4.0.0
 
 需要 `surreal` 4.0.0 二进制（Windows 为 `surreal-v4.0.0.windows-amd64.exe`；Linux 为 `surreal-v4.0.0.linux-amd64.tgz` 解压出的 `surreal`）。
 
@@ -606,7 +693,7 @@ python scripts/validate_changes.py
 
 数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、31 条 API、`search_text` 投影与 BM25 索引，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record / range<min,max>` 标量边界和原生类型请求队列一致性。
 
-### 6.2 端到端测试覆盖（`scripts/e2e_test.py`）
+### 7.2 端到端测试覆盖（`scripts/e2e_test.py`）
 
 - 认证：原生 `/signin`、原生 Bearer `$auth` 上下文、旧自定义认证路由不存在、`X-Access-Token` 与 `Authorization: Token` 不再作为回退；`WITH REFRESH` 续期和封装登出由 `frontend/scripts/sdk-smoke.mjs` 验证。
 - NGAC 决策：23 组 allow/deny 场景（成员、财务、禁止、有限期禁止、过期授权、缺失 PC、租户隔离、集团共享、集团管理员只读跨租户、平台超管跨租户）。
@@ -618,8 +705,9 @@ python scripts/validate_changes.py
 - 类型化标签：类型注册权限、禁止 `result/int`、record 可选/未知/必填字段、所有复合类型正反向值、显式 `null`、合并策略、接口预检/默认值/分离、selector 数值与 variant case 查询、跨租户和 NGAC 读权限过滤。
 - 检索：BM25 命中与分数、CJK 二字子串、租户作用域、跨租户与 PROHIBIT 过滤、短查询/越界 limit/未知租户 400·404、写后即时可搜、改正文后旧词消失新词命中、删除后掉出索引。
 - 管理：集团/租户/用户开通、重复冲突、角色列表作用域、新租户管理员原生登录并管理本租户、跨租户用户开通拒绝和超管跨租户节点。
+- 三层策略：清单因用户而异（超管 5 个 UI + 6 个 API、carol 4 个 UI、alice 3 个 UI）、`mode=ngac` 真的走图（`ui:ngac-graph` 只对能读 `oa_acme_root` 的账号出现）、匿名调 `/auth/routes` 是 401 而非 403、成员调 `/admin/routes` 是 403、路由开关即时增删清单项、字段掩码随角色变化且可开关、写守卫返回 `field_forbidden` 且行内容不变、行范围 `none` 使可见数归零再恢复。
 
-## 7. 适配真实企业的建议
+## 8. 适配真实企业的建议
 
 1. 用 `/admin/groups` 和 `/admin/tenants` 建立集团/租户骨架（或直接按 seed 文件方式批量导入）。
 2. 把部门/岗位映射为 UA（如 `ua_<tenant>_<dept>`），通过 `/ngac/assign` 把 UA 挂到对应 PC；把文档域/数据域映射为 OA 树，把具体业务资源映射为 `object` 节点并挂到 OA。

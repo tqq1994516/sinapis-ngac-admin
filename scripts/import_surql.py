@@ -43,6 +43,7 @@ FRAMEWORK_FILES = [
     "20_ngac_core.surql",
     "25_tag_core.surql",
     "30_auth_authz.surql",
+    "34_policy.surql",
     "40_api_services_auth.surql",
     "41_api_services_ngac.surql",
     "42_api_services_resources.surql",
@@ -52,6 +53,7 @@ FRAMEWORK_FILES = [
     "46_graphql_readonly.surql",
     "47_type_ddl.surql",
     "50_api_routes.surql",
+    "51_api_policy_routes.surql",
 ]
 
 

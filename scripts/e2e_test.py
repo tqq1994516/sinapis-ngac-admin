@@ -1219,6 +1219,97 @@ def main() -> int:
                   for row in preview_rows),
           "root gets the exact statement the applier would run (dry-run)", preview)
 
+    # ------------------------- data-driven route / row / field permissions
+    section("Route, row and field policies are configured as data and enforced in-database")
+
+    status, payload = api("GET", "/auth/routes", token=alice)
+    anon_alice = {r.get("key") for r in (data_of(payload).get("ui") or [])}
+    check(status == 200 and "ui:identity" in anon_alice and "ui:policy-admin" not in anon_alice,
+          "a member's manifest lists the member screens only", payload)
+
+    status, payload = api("GET", "/auth/routes", token=superadmin)
+    super_ui = {r.get("key") for r in (data_of(payload).get("ui") or [])}
+    super_api = set(data_of(payload).get("api") or [])
+    check(status == 200 and "ui:policy-admin" in super_ui
+          and "api:get:/admin/routes" in super_api,
+          "the platform admin sees the configuration screens and endpoints", payload)
+
+    status, payload = api("GET", "/auth/routes", token=carol)
+    carol_ui = {r.get("key") for r in (data_of(payload).get("ui") or [])}
+    check(status == 200 and "ui:ngac-graph" in carol_ui and "ui:ngac-graph" not in anon_alice,
+          "an NGAC-mode screen follows the graph, not the role name",
+          {"carol": sorted(carol_ui), "alice": sorted(anon_alice)})
+
+    status, payload = api("GET", "/auth/routes")
+    check(status == 401, "an unauthenticated manifest call is 401, not a confusing 403", payload)
+
+    status, _ = api("GET", "/admin/routes", token=alice)
+    check(status == 403, "a member is blocked by the route permission hook before the handler runs", status)
+    status, payload = api("GET", "/admin/routes", token=superadmin)
+    check(status == 200 and data_of(payload).get("total", 0) >= 10,
+          "the platform admin can read the route policy table", payload)
+
+    # A screen can be switched off without a redeploy, and switched back on.
+    status, payload = api("POST", "/admin/routes", {"key": "ui:ngac-check", "mode": "never"}, superadmin)
+    check(status == 200, "the route policy endpoint accepts an upsert", payload)
+    status, payload = api("GET", "/auth/routes", token=alice)
+    check(status == 200 and "ui:ngac-check" not in {r.get("key") for r in data_of(payload).get("ui") or []},
+          "disabling a route removes it from the manifest", payload)
+    api("POST", "/admin/routes",
+        {"key": "ui:ngac-check", "kind": "ui", "label": "NGAC 权限诊断", "mode": "authenticated", "sort": 30},
+        superadmin)
+    status, payload = api("GET", "/auth/routes", token=alice)
+    check(status == 200 and "ui:ngac-check" in {r.get("key") for r in data_of(payload).get("ui") or []},
+          "re-enabling the route brings it back", payload)
+
+    # Field masking: the same column is masked for a member and readable for the
+    # tenant admin, and the toggle is a single row.
+    status, payload = api("POST", "/admin/fields", {
+        "table_name": "resource", "field": "content",
+        "read_role": "tenant_admin", "read_action": "mask", "mask": "[restricted]",
+    }, superadmin)
+    check(status == 200, "the field policy endpoint accepts an upsert", payload)
+
+    status, payload = api("GET", "/resources", token=alice)
+    alice_rows = data_of(payload).get("resources") or []
+    check(status == 200 and bool(alice_rows) and all(r.get("content") == "[restricted]" for r in alice_rows),
+          "a member receives the masked value for a protected column", alice_rows[:2])
+
+    status, payload = api("GET", "/resources", token=carol)
+    carol_rows = data_of(payload).get("resources") or []
+    check(status == 200 and any(r.get("content") not in (None, "[restricted]") for r in carol_rows),
+          "a tenant admin still reads the real value", carol_rows[:2])
+
+    api("POST", "/admin/fields", {"table_name": "resource", "field": "content", "enabled": False}, superadmin)
+    status, payload = api("GET", "/resources", token=alice)
+    check(status == 200 and any(r.get("content") != "[restricted]" for r in data_of(payload).get("resources") or []),
+          "disabling the policy restores the plain column", payload)
+    api("POST", "/admin/fields", {"table_name": "resource", "field": "content", "enabled": False}, superadmin)
+
+    # Write guard: a column the caller may not write is refused, not silently dropped.
+    api("POST", "/admin/fields", {
+        "table_name": "resource", "field": "title",
+        "read_role": "public", "write_role": "none", "mask": "***",
+    }, superadmin)
+    status, payload = api("PATCH", "/resources/res_acme_handbook", {"title": "hijacked"}, carol)
+    check(status == 403 and error_code(payload) == "field_forbidden",
+          "a write to a forbidden column is rejected with field_forbidden", payload)
+    api("POST", "/admin/fields", {"table_name": "resource", "field": "title", "enabled": False}, superadmin)
+    status, payload = api("GET", "/resources/res_acme_handbook", token=alice)
+    check(status == 200 and data_of(payload).get("title") == "Acme Product Handbook",
+          "the rejected write never touched the row", payload)
+
+    # Row scope: a switch, not a code change.
+    status, payload = api("POST", "/admin/scopes", {"table_name": "resource", "strategy": "none"}, superadmin)
+    check(status == 200, "the row scope endpoint accepts a strategy", payload)
+    status, payload = api("GET", "/resources", token=alice)
+    check(status == 200 and data_of(payload).get("count") == 0,
+          "strategy=none hides every row for the member", payload)
+    status, payload = api("POST", "/admin/scopes", {"table_name": "resource", "strategy": "ngac"}, superadmin)
+    status, payload = api("GET", "/resources", token=alice)
+    check(status == 200 and data_of(payload).get("count", 0) > 0,
+          "strategy=ngac restores the per-row graph check", payload)
+
     # ------------------- AUTHENTICATE hook materializes enum types without root
     section("The AUTHENTICATE hook materializes machine-built enum types (no root step)")
 

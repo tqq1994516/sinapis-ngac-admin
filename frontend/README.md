@@ -62,12 +62,21 @@ await db.invalidate();  // 当前 SDK 连接立即退出认证状态
 - 如要求所有连接的 access token 都即时全局失效，需要增加 `AUTHENTICATE + jti` 状态校验或类似服务端撤销列表。本样例没有把这一限制伪装成“全局即时登出”。
 - 浏览器封装只是开发体验边界，不是安全边界：前端代码可以被查看或修改，真正的鉴权仍在数据库 Custom API 和 NGAC 函数中执行。
 
+## 路由与页面权限
+
+- 登录后调用 `GET /auth/routes` 得到数据库为本账号裁剪出的清单 `{ui: [...], api: [...]}`（`frontend/src/lib/route-policy.ts`，60 秒缓存，登出即失效）。
+- `RequireRoute policy="ui:policy-admin"`（`src/components/RouteGuard.tsx`）守卫真实路由 `/policy`：没有该 key 时直接渲染「无权限」面板，因此手输 URL 也不会加载页面。
+- `PolicyGate policy="ui:resources|ui:ngac-check|ui:ngac-graph"` 守卫主页区块：未授权区块不挂载，也就不会发出任何数据请求。
+- 顶部导航只列出清单中的条目；`/policy` 页面（`src/pages/PolicyPage`）可改 `route_policy / row_scope / field_policy`，保存后调用一次 `reload()`，导航与区块即时变化，无需重新部署。
+- 前端守卫只是体验层：真正的拒绝发生在 Custom API 的 `PERMISSIONS WHERE fn::route::allow()` 钩子和服务函数里，改前端代码也拿不到数据。
+
 ## 页面中的 Custom API 示例
 
-- 当前身份：`GET /auth/me`，返回原生 `$auth` 对应的 `context` 与 `user`，不包含应用会话字段。
-- 资源中心：`GET /resources`、`POST /resources`、`DELETE /resources/:id`。
+- 当前身份：`GET /auth/me`，返回原生 `$auth` 对应的 `context`、投影后的 `user` 与 `routes` 清单，不包含应用会话字段。
+- 资源中心：`GET /resources`、`POST /resources`、`DELETE /resources/:id`，行范围与列掩码由数据库策略决定。
 - 权限诊断：`POST /ngac/check`；管理员可调用 `POST /ngac/explain` 查看阻塞点与证据。
 - 图审计：`GET /ngac/graph`，平台超管可留空 tenant 查询全图；统计面板同时展示 ASSIGN、ASSOC、PROHIBIT 与轻量 GOVERN。
+- 策略控制台：`GET|POST /admin/routes`、`/admin/scopes`、`/admin/fields`，仅平台超管。
 - 最近响应面板展示每次业务请求的真实 JSON，便于对照 SurQL 函数调试。
 
 ## 验证

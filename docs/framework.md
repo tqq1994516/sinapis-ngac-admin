@@ -65,6 +65,7 @@ framework/surql/
   20_ngac_core.surql          # 闭包、PC 计算、check、explain
   25_tag_core.surql           # 标签 Schema/值校验、写入、权限与 selector
   30_auth_authz.surql         # RECORD access、$auth middleware、管理权限与解析 helper
+  34_policy.surql             # 路由 / 行 / 字段三层策略表与库内校验函数
   40_api_services_auth.surql  # /auth/me 原生身份与上下文查询
   41_api_services_ngac.surql  # check / explain / graph + node / edge CRUD
   42_api_services_resources.surql # 业务资源 CRUD
@@ -73,16 +74,18 @@ framework/surql/
   45_api_services_tags.surql  # 标签注册、实体值、接口和 selector 服务
   46_graphql_readonly.surql   # GraphQL 只读视图、$auth 上下文与 Schema 白名单
   47_type_ddl.surql           # 原生类型（DEFINE TYPE）请求队列
-  50_api_routes.surql         # 30 条 DEFINE API 路由
+  50_api_routes.surql         # 35 条 DEFINE API 路由（方法级 PERMISSIONS 钩子）
+  51_api_policy_routes.surql  # /auth/routes 清单与 /admin/routes|scopes|fields 配置接口
 
 example/seed/
   10_org_and_nodes.surql      # Nova 集团、Acme/Globex 租户、节点与 ASSIGN
   20_policy_edges.surql       # ASSOC / PROHIBIT（永久、有限期、已过期证据、跨租户）
   30_users_resources.surql    # 7 个演示账号、6 个样例资源及对应 object 节点
   40_typed_tags.surql         # 10 个命名类型、13 个标签定义与 17 条标签值
+  50_policy.surql             # 5 个 UI 策略、6 个管理端点、行范围与字段策略
 ```
 
-导入顺序严格为：`00` → `10` → `12` → `15` → `20` → `25` → `30` → `40` → `41` → `42` → `43` → `44` → `45` → `46` → `47` → `50` → `example/seed/10` → `20` → `30` → `40`。本地/CI 均可直接运行 `python scripts/import_surql.py`（加 `--reset` 会先删除 `ngac` namespace 再导入）。所有文件只描述当前状态，不含历史数据迁移；`15` 必须先于业务服务和 seed 导入；`12/25/45` 必须先于标签样例，使 `40_typed_tags.surql` 通过正式 `fn::tag::write` 校验路径写值；`46` 必须晚于 `42/45`，因为视图权限表达式引用资源与标签读判定函数；`47` 必须晚于 `30`，其队列函数复用管理权限 helper。
+导入顺序严格为：`00` → `10` → `12` → `15` → `20` → `25` → `30` → `34` → `40` → `41` → `42` → `43` → `44` → `45` → `46` → `47` → `50` → `51` → `example/seed/10` → `20` → `30` → `40` → `50`。本地/CI 均可直接运行 `python scripts/import_surql.py`（加 `--reset` 会先删除 `ngac` namespace 再导入）。所有文件只描述当前状态，不含历史数据迁移；`15` 必须先于业务服务和 seed 导入；`34` 必须先于 `40/41/42/50/51`，因为方法级 `PERMISSIONS` 钩子引用 `fn::route::allow`；`12/25/45` 必须先于标签样例，使 `40_typed_tags.surql` 通过正式 `fn::tag::write` 校验路径写值；`46` 必须晚于 `42/45`，因为视图权限表达式引用资源与标签读判定函数；`47` 必须晚于 `30`，其队列函数复用管理权限 helper。
 
 ## 4. 数据模型
 
@@ -195,6 +198,18 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 - 接口附加先预检所有必需项，再填默认值，避免部分写入；实体标签写入按平台/租户/集团作用域管理。
 - selector 支持 `eq / exists / contains / gt / gte / lt / lte`，候选结果逐条经过实体读权限检查；资源还会调用 `fn::resource::can_read`，不是仅按 tenant 过滤。
 - 标签表当前没有接入 `change_event` 或 `/history` 白名单；命名类型不可变，标签值历史不等同于 NGAC 版本历史。
+
+### 4.8 访问策略表（路由 / 行 / 字段）
+
+NGAC 回答「这个用户对这个对象能做这个操作吗」，但后台管理系统还需要回答三个更靠近 HTTP 的问题：这个 URL 能不能进、这次查询能返回哪些行、这些列能不能读能不能写。三张策略表把这三层也做成数据（详见 §8.10）：
+
+| 表 | 作用 |
+| --- | --- |
+| `route_policy` | 一条记录 = 一个 API 方法或一个前端页面；`mode` 决定放行条件，`ngac` 模式下按 `node` + `op` 走图 |
+| `row_scope` | 一张表一条记录：`ngac`（逐行过图）/ `tenant` / `all` / `none` |
+| `field_policy` | 一列一条记录：读角色不足时 `mask` 或 `hide`，写角色为 `none` 时写入直接 `field_forbidden` |
+
+三张表都是 `SCHEMAFULL PERMISSIONS NONE`，只在 definer 上下文的钩子与服务函数中被读取。
 
 ## 5. NGAC 决策语义
 
@@ -339,9 +354,9 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 
 ## 8. Custom API 路由与服务
 
-### 8.1 路由清单（31 条 `DEFINE API`）
+### 8.1 路由清单（35 条 `DEFINE API`）
 
-前缀：`/api/ngac/main`。
+前缀：`/api/ngac/main`。**每个方法级块都带 `PERMISSIONS WHERE fn::route::allow('<key>')`**，路由身份（`api:<method>:<path>`）在定义处写死——因为 `$request` 里没有 path/uri，全局 middleware 看不到路由身份。
 
 **公开**
 
@@ -353,7 +368,11 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 
 | 方法与路径 | 权限/说明 |
 | --- | --- |
-| `GET /auth/me` | 返回当前 `context` 与 `user` |
+| `GET /auth/me` | 返回 `context`、投影后的 `user` 与 `routes` 清单 |
+| `GET /auth/routes` | 当前调用者的 UI / API 清单（`route_policy` + NGAC 图裁剪结果），前端路由据此渲染 |
+| `GET /admin/routes`、`POST /admin/routes` | 路由策略列表 / upsert，仅平台超管 |
+| `GET /admin/scopes`、`POST /admin/scopes` | 行范围策略列表 / upsert，仅平台超管 |
+| `GET /admin/fields`、`POST /admin/fields` | 字段策略列表 / upsert，仅平台超管 |
 | `POST /ngac/check` | NGAC 决策；`{op, object, user?}`；`user` 可传 username / `u_xxx` / `node:u_xxx` |
 | `POST /ngac/explain` | 审计解释与阻塞点；需对对象有审计权限 |
 | `GET /ngac/graph[?tenant=slug]` | NGAC 图查询；按角色/参数返回 all/group/tenant 作用域 |
@@ -560,6 +579,57 @@ curl -sS -X POST "$SURREAL_URL/sql" -u root:root \
 - **MATCHES 运算符只能吃函数参数**：`@@ $q` 可行；`LET $q2 = $q` 后再用会报 `stale IR id: ir_lower::expr: value`，`@1@ <string>$q` 会丢掉 MATCHES 子句（`no MATCHES clause found`），`$req.query.q` 也不行。因此拆成 `fn::search::hits($q, $tenant, $group, $platform, $limit)`（只做检索，`$q` 是形参）和 `fn::api::search($req)`（校验、作用域、NGAC 过滤、投影）。
 
 检索顺序固定为「作用域过滤 → 全文匹配 → NGAC 读权限」：全文谓词必须待在 `WHERE` 里，事后在 SurrealQL 里过滤会把全库打分一遍；命中后再逐条 `fn::resource::can_read`，所以跨租户文档和 PROHIBIT 掉的文档都不会出现在结果里（e2e 有对应用例）。`limit` 来自查询串，永远是字符串，需要 `type::int()` 显式转换，非数字返回 `invalid_search_limit`。
+
+### 8.10 数据驱动的三层策略：路由 / 行 / 字段
+
+目标：把「哪些页面能打开、哪些行能看见、哪些列能读能写」从代码搬到表里，全部在库内裁决，前端只渲染数据库给出的结果。三张策略表都在 `34_policy.surql`，配置接口在 `51_api_policy_routes.surql`。
+
+| 表 | 关键字段 | 作用点 |
+| --- | --- | --- |
+| `route_policy` | `key`(unique) / `kind`(api\|ui) / `mode` / `node` + `op` / `enabled` / `sort` | 每个 API 方法的 `PERMISSIONS WHERE fn::route::allow('<key>')`，以及 `/auth/routes` 清单 |
+| `row_scope` | `table_name`(unique) / `strategy`(ngac\|tenant\|all\|none) / `enabled` | 服务函数内 `fn::row::visible($ctx, "resource", $row)` 过滤候选行 |
+| `field_policy` | `table_name`+`field`(unique) / `read_role` + `read_action`(mask\|hide) / `write_role` / `mask` | 返回前 `fn::field::project*()`，写入前 `fn::field::guard_write()` |
+
+`mode` 的六种取值覆盖了后台管理系统的常见需求：`authenticated`（任何已登录者）、`platform`（平台超管）、`tenant_admin`、`group_admin`、`ngac`（对 `node` 做 `op` 判定，可选行级判定）、`never`（直接下线某个页面或端点，不删代码）。
+
+三张表都是 `PERMISSIONS NONE`：只有 definer 上下文的钩子和服务函数能读，业务侧没有任何直读路径。
+
+**路由钩子的四个实测性质**（4.0.0，均已验证，直接决定写法）：
+
+1. `PERMISSIONS WHERE` 表达式**能看到 `$auth`**，因此可以按调用者角色/mod 做前置放行；
+2. 它**在 definer 上下文求值**，所以能读 `PERMISSIONS NONE` 的 `route_policy`；
+3. 返回 `false` 时服务端直接 `403 Permission denied`，**不会**进入 `MIDDLEWARE`；
+4. 它**在 `MIDDLEWARE` 之前求值**——所以匿名请求必须让 `fn::route::allow()` 返回 `true`，否则 401 会变成误导性的 403。`fn::route::allow` 的第一行就是 `$auth = NONE → true`，401 交给 `fn::mw::auth()` 给。
+
+```surql
+-- 每个方法块一个钩子，key 与定义处路径一致
+FOR get
+  MIDDLEWARE api::res::body('json'), fn::mw::auth()
+  PERMISSIONS WHERE fn::route::allow('api:get:/admin/routes')
+  THEN { fn::api::route_list($request) }
+```
+
+**行与字段的实际接线**（`42_api_services_resources.surql`）：
+
+```surql
+-- 列表：先按作用域取候选，再逐行过策略，最后投影字段
+LET $rows = SELECT * FROM resource WHERE <scope predicate>;
+LET $visible = array::filter($rows, |$r| fn::row::visible($ctx, "resource", $r));
+RETURN fn::http::ok(200, { count: array::len($visible),
+  resources: array::map($visible, |$r| fn::field::project_all($ctx, "resource", $r)) });
+
+-- 写入：先过 NGAC 可写，再过字段写策略，命中即 403 field_forbidden
+LET $denied = fn::field::guard_write($ctx, "resource", $body);
+IF $denied != NONE { RETURN fn::http::error(403, "field_forbidden", "...", {fields: $denied}) };
+```
+
+字段投影用 `object::entries` / `object::from_entries` / `object::remove` 构造副本，`read_action = "hide"` 时移除键、`"mask"` 时替换为 `mask` 文本；写入守卫只接受白名单内的键，`write_role = "none"` 表示该列对任何调用者都只读。
+
+**为什么不打开表级 `PERMISSIONS`**：本项目刻意保持表权限关闭（`PERMISSIONS NONE` + 服务函数），因为行级 `PERMISSIONS` 会在每次查询（含 GraphQL、含内部计数）上多求值一次，且难以对「为什么这行不可见」给出统一审计口径；把行/列策略集中在服务函数里，策略变更只影响那几个函数，行为与审计解释保持一致。
+
+**前端零硬编码**（`frontend/src/lib/route-policy.ts`、`components/RouteGuard.tsx`、`pages/PolicyPage`）：登录后取 `GET /auth/routes` 得到 `{ui: [...], api: [...]}`，导航项、页面与区块都由这份清单驱动；`RequireRoute` 守卫真实 URL（直接输入 `/policy` 也会落到「无权限」面板），`PolicyGate` 守卫页内区块（未授权区块连数据都不会请求）。策略控制台改一行就即时生效，前端只做一次 `reload()`。
+
+
 
 ## 9. SurrealDB 4.0.0 实现注意事项（已落到代码）
 
