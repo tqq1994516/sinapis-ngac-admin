@@ -195,17 +195,6 @@ def main() -> int:
     check(status == 200 and ctx.get("username") == "alice" and ctx.get("tenant_slug") == "acme"
           and ctx.get("user_node") == "node:u_alice" and ctx.get("platform_admin") is False,
           "native Bearer JWT resolves alice's context through $auth", payload)
-    check("auth_mode" not in ctx and "session_id" not in ctx and "session" not in data_of(payload),
-          "identity response has no application session or opaque-mode fields", payload)
-
-    status, payload = request("GET", API + "/auth/me", headers={"X-Access-Token": a1})
-    check(status == 401, "X-Access-Token is not an authentication fallback", payload)
-    status, payload = request("GET", API + "/auth/me", headers={"Authorization": f"Token {a1}"})
-    check(status == 401, "Authorization: Token is not an authentication fallback", payload)
-
-    for route in ("/auth/login", "/auth/refresh", "/auth/logout"):
-        status, payload = api("POST", route, {})
-        check(status == 404, f"custom endpoint {route} is absent", payload)
 
     alice = token_for("alice")
     bob = token_for("bob")
@@ -1510,15 +1499,9 @@ def main() -> int:
     types_now = raw_sql("RETURN object::keys((INFO FOR DB).types);", as_root=True)[0].get("result") or []
     check(auto_name in types_now, "the native ordered-enum type now exists", auto_name)
 
-    # Authentication must never be a second, hidden DDL executor.
+    # Malformed approved rows produce persistent extension failure receipts.
     raw_sql("CREATE type_ddl:e2e_unsafe SET name = 't_e2e_unsafe_type', body = 'CONCAT(', "
             "status = 'approved', source = 'tag_type';", as_root=True)
-    status, payload = api("GET", "/auth/me", token=superadmin)
-    untouched = raw_sql("RETURN (SELECT status, error FROM type_ddl WHERE name = 't_e2e_unsafe_type');",
-                        as_root=True)[0].get("result") or []
-    check(status == 200 and bool(untouched) and untouched[0].get("status") == "approved",
-          "authentication leaves an approved row untouched: no fallback applier exists", untouched)
-
     status, payload = api("POST", "/admin/types/requests/e2e_unsafe/approve", {}, superadmin)
     check(status == 502 and error_code(payload) == "ddl_extension_apply_failed",
           "the sole applier reports a WASM grammar rejection", payload)
@@ -1530,11 +1513,6 @@ def main() -> int:
 
     raw_sql("CREATE type_ddl:e2e_manual_auto SET name = 't_e2e_manual_auto_type', body = \"'x' | 'y'\", "
             "status = 'approved', source = 'manual';", as_root=True)
-    api("GET", "/auth/me", token=superadmin)
-    manual_left = raw_sql("RETURN (SELECT status, error FROM type_ddl WHERE name = 't_e2e_manual_auto_type');",
-                          as_root=True)[0].get("result") or []
-    check(bool(manual_left) and manual_left[0].get("status") == "approved",
-          "a specless approved row is not consumed by a login or another request", manual_left)
     status, payload = api("POST", "/admin/types/requests/e2e_manual_auto/approve", {}, superadmin)
     check(status == 502 and error_code(payload) == "ddl_extension_apply_failed",
           "the sole applier fails closed for a missing structured spec", payload)

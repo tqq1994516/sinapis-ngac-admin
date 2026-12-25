@@ -9,8 +9,7 @@
 --      its bound root account and host http::post to execute one DEFINE TYPE;
 --   5) OK / ERR is written back as applied / failed with applied_via=extension.
 --
--- There is no AUTHENTICATE DDL hook, eval::surql path, root manual applier or
--- external apply script. Extension installation is a required deployment step.
+-- Extension installation is a required deployment step.
 -- The root HTTP request has its own transaction; the SurQL receipt cannot roll
 -- back an already committed DDL. OVERWRITE makes an explicit retry idempotent.
 --

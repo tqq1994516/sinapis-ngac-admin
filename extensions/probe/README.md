@@ -1,6 +1,6 @@
 # Surrealism 扩展：唯一运行时 DDL 执行器
 
-本目录包含主框架必需的 Surrealism/WASM 归档。主实例将它定义为 `ext::ngac_ddl`，由 `fn::ddl::apply_one()` 调用 `apply_type(name, body)`。**运行时 `DEFINE TYPE` 只能经这条显式 root 代理执行；没有 `AUTHENTICATE` 自动落库、`eval::surql`、root 手工 applier 或其他兜底通道。**
+本目录包含主框架必需的 Surrealism/WASM 归档。主实例将它定义为 `ext::ngac_ddl`，由 `fn::ddl::apply_one()` 调用 `apply_type(name, body)`。**运行时 `DEFINE TYPE` 通过这条显式 root 代理同步执行。**
 
 ## 权限模型与调用链
 
@@ -96,7 +96,7 @@ python scripts/verify_extension.py `
   --bucket "$PWD/extensions/probe/dist"
 ```
 
-该实例需以 `memory`、`--allow-experimental surrealism`、`--allow-net 127.0.0.1:18014` 和相同 bucket allowlist 启动。验证覆盖 ABI 5、纯计算、root/RECORD 调用者事务差异、显式 root 代理的枚举与复合类型、SQL 注入拒绝和负向类型检查。GitHub Actions 使用独立 18004 等价探针端口运行同一脚本；主 E2E 则验证 Custom API 审批、同步回执和无兜底行为。
+该实例需以 `memory`、`--allow-experimental surrealism`、`--allow-net 127.0.0.1:18014` 和相同 bucket allowlist 启动。验证覆盖 ABI 5、纯计算、root/RECORD 调用者事务差异、显式 root 代理的枚举与复合类型、SQL 注入拒绝和负向类型检查。GitHub Actions 使用独立 18004 等价探针端口运行同一脚本；主 E2E 验证 Custom API 审批、同步回执、失败回执与重试行为。
 
 ## 运维与安全边界
 

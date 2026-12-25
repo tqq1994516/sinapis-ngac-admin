@@ -447,10 +447,9 @@ DEFINE API OVERWRITE '/admin/users'
 -- ---------------------------------------------------------------------------
 -- Administration (native type / DEFINE TYPE request queue)
 -- Filing is open to platform, tenant and group administrators; only the platform
--- administrator may approve. Requests carry a structured spec (never SurrealQL
--- text). Approval synchronously calls the mandatory ext::ngac_ddl WASM root
--- proxy and writes an applied/failed receipt. There is no AUTHENTICATE DDL
--- hook, eval::surql path or root manual fallback.
+-- administrator may approve. Requests carry a structured spec. Approval
+-- synchronously calls the mandatory ext::ngac_ddl WASM root proxy and writes an
+-- applied/failed receipt.
 -- ---------------------------------------------------------------------------
 DEFINE API OVERWRITE '/admin/types/requests'
   FOR any

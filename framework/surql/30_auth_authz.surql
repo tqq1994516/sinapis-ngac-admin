@@ -43,9 +43,7 @@ DEFINE ACCESS OVERWRITE app_user ON DATABASE TYPE RECORD
         AND active = true
         AND crypto::argon2::compare(password_hash, $password)
   )
-  -- AUTHENTICATE is used only for session/account validity. Runtime DDL never
-  -- runs here: the sole execution path is the approved Custom API request
-  -- calling ext::ngac_ddl::apply_type (see 47_type_ddl.surql).
+  -- Resolve the authenticated record and require an active account.
   WITH REFRESH
   DURATION FOR GRANT 30d, FOR TOKEN 15m, FOR SESSION 30d
   AUTHENTICATE (

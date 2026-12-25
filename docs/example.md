@@ -150,7 +150,7 @@ curl -sS "$BASE/auth/me" \
   -H "Authorization: Bearer $ACCESS" | python -m json.tool
 ```
 
-原生 `/signin` 响应包含 `code`、`details` 和 `token`；本项目的 `WITH REFRESH` 配置使 `token` 为 `{access, refresh}` 对象。这里仅取 `token.access` 用于 curl 业务接口演示；完整 token 对、自动续期、`revoke()` 与 `invalidate()` 请使用 `frontend/` 中的 JS SDK，不再调用自定义 `/auth/login`、`/auth/refresh` 或 `/auth/logout`。
+原生 `/signin` 响应包含 `code`、`details` 和 `token`；本项目的 `WITH REFRESH` 配置使 `token` 为 `{access, refresh}` 对象。这里仅取 `token.access` 用于 curl 业务接口演示；完整 token 对、自动续期、`revoke()` 与 `invalidate()` 请使用 `frontend/` 中的 JS SDK。
 
 ### 5.2 NGAC 决策与审计
 
@@ -538,7 +538,7 @@ curl -sS -X POST "$ORIGIN/sql" -u root:root -H "Surreal-NS: ngac" -H "Surreal-DB
   -H 'Content-Type: text/plain' --data-binary 'RETURN enum::values("tag_acme_env");'
 ```
 
-`tag_type` 注册 `kind = "enum"` 时会由 `type_ddl_from_tag_type` 事件自动登记候选请求（例如 seed 的 `core:region@1` 会生成 `tag_core_region_v1 AS 'nanjing' | 'shanghai' | 'beijing'`）。手工 `manual` 与自动 `tag_type` 请求都在审批时同步调用 `ext::ngac_ddl::apply_type()`；WASM 完整解析 name/body 后，通过受控 root BINDINGS 回连本实例 `/sql`，只执行一条 `DEFINE TYPE OVERWRITE`。`AUTHENTICATE` 不处理队列，登录或 refresh 不会产生隐藏 DDL。若回执未完成而请求停在 `approved`，可重试同一个 approve API；重试仍走同一扩展且语句幂等，没有第二执行器。
+`tag_type` 注册 `kind = "enum"` 时会由 `type_ddl_from_tag_type` 事件自动登记候选请求（例如 seed 的 `core:region@1` 会生成 `tag_core_region_v1 AS 'nanjing' | 'shanghai' | 'beijing'`）。手工 `manual` 与自动 `tag_type` 请求都在审批时同步调用 `ext::ngac_ddl::apply_type()`；WASM 完整解析 name/body 后，通过受控 root BINDINGS 回连本实例 `/sql`，只执行一条 `DEFINE TYPE OVERWRITE`。若回执未完成而请求停在 `approved`，可重试同一个 approve API；重试通过同一扩展执行且语句幂等。
 
 ### 5.12 标签类型废弃与迁移
 
@@ -736,7 +736,7 @@ python scripts\install_extension.py
 python scripts\import_surql.py          # 如需清空重建：python scripts\import_surql.py --reset
 python scripts\validate_data.py         # 数据、模型与原生认证边界校验
 python scripts\e2e_test.py              # 原生 Bearer JWT + 同步扩展 DDL 端到端验证
-python scripts\validate_types.py        # 只存在 extension 成功回执，无旧兜底函数
+python scripts\validate_types.py        # 类型注册表、执行回执与扩展 provenance 校验
 ```
 
 ```bash
@@ -761,14 +761,14 @@ python scripts/validate_changes.py
 
 ### 7.2 端到端测试覆盖（`scripts/e2e_test.py`）
 
-- 认证：原生 `/signin`、原生 Bearer `$auth` 上下文、旧自定义认证路由不存在、`X-Access-Token` 与 `Authorization: Token` 不再作为回退；`WITH REFRESH` 续期和封装登出由 `frontend/scripts/sdk-smoke.mjs` 验证。
+- 认证：原生 `/signin`、Bearer `$auth` 上下文和无效凭据拒绝；`WITH REFRESH` 续期与封装登出由 `frontend/scripts/sdk-smoke.mjs` 验证。
 - NGAC 决策：23 组 allow/deny 场景（成员、财务、禁止、有限期禁止、过期授权、缺失 PC、租户隔离、集团共享、集团管理员只读跨租户、平台超管跨租户）。
 - 审计：`explain` 缺失 PC 阻塞点、活跃禁止边、有限期禁止 `until`、过期关联证据、允许决策无阻塞点、解释接口的管理权限。
 - 图：租户图、集团作用域图、超管全量图、普通用户 403、跨租户管理员 403、不存在租户 404。
 - CRUD：节点增删改查与重复/非法 kind/受保护节点；ASSIGN/ASSOC/PROHIBIT 永久与有限期创建、重复冲突、非法策略对、非法 `until`、删除、节点引用保护；租户管理员跨租户边 403；集团管理员集团级节点与部分跨租户 ASSOC。
 - 资源：创建生成无连字符 object id、同步事件更新节点、读/更新/删除、Alice 创建与删除边界、Bob prohibition 拒绝、列表 NGAC 过滤、Globex/Acme 隔离、集团共享资源。
 - 事件与历史：资源 v1/v2 快照、object 独立时间线、ASSIGN 创建/删除及删除前快照、资源删除后追溯、轻量边自动清理、普通用户与跨租户 403、非法表/时间参数 400。
-- 原生类型：结构化 spec、租户/集团申请与超管审批、WASM 同步落库复合类型和自动枚举、`applied_via=extension`、SQL 注入拒绝、失败回执、同路径重试，以及登录/普通请求绝不处理 DDL、旧兜底函数不存在。
+- 原生类型：结构化 spec、租户/集团申请与超管审批、WASM 同步落库复合类型和自动枚举、`applied_via=extension`、SQL 注入拒绝、失败回执与同路径重试。
 - 类型化标签：类型注册权限、禁止 `result/int`、record 可选/未知/必填字段、所有复合类型正反向值、显式 `null`、合并策略、接口预检/默认值/分离、selector 数值与 variant case 查询、跨租户和 NGAC 读权限过滤。
 - 检索：BM25 命中与分数、CJK 二字子串、租户作用域、跨租户与 PROHIBIT 过滤、短查询/越界 limit/未知租户 400·404、写后即时可搜、改正文后旧词消失新词命中、删除后掉出索引。
 - 管理：集团/租户/用户开通、重复冲突、角色列表作用域、新租户管理员原生登录并管理本租户、跨租户用户开通拒绝和超管跨租户节点。

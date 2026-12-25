@@ -3,7 +3,6 @@
 
 The server must already run with surrealism, the archive parent in
 SURREAL_BUCKET_FOLDER_ALLOWLIST, and --allow-net for this URL's host:port.
-No AUTHENTICATE/eval::surql/root manual fallback is installed.
 """
 
 from __future__ import annotations

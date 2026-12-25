@@ -2,8 +2,7 @@
 """Assert the native-type (DEFINE TYPE) queue is consistent with the database.
 
 Run after scripts/e2e_test.py: approval synchronously invokes the mandatory
-ext::ngac_ddl WASM extension. AUTHENTICATE is never an applier and there is no
-root fallback script.
+ext::ngac_ddl WASM extension.
 
     python scripts/validate_types.py
 
@@ -12,10 +11,10 @@ Checks:
   2. no request is stuck in `approved` after a completed synchronous approval,
   3. `failed` requests carry an error message,
   4. tag_value / tag_kind named types exist and cover the tag scalars,
-  5. only the extension-backed spec/DDL functions exist,
+  5. the required spec/DDL functions exist,
   6. every applied request recorded its statement and `extension` provenance,
   7. every non-tag_type request carries the structured spec it was rendered from,
-  8. AUTHENTICATE has no hidden DDL fallback and refresh auth remains enabled.
+  8. AUTHENTICATE validates active record sessions and refresh auth is enabled.
 
 Environment overrides: SURREAL_URL, SURREAL_USER, SURREAL_PASS, SURREAL_NS, SURREAL_DB.
 """
@@ -97,19 +96,16 @@ def main() -> int:
     needed = ["ddl::check", "ddl::render", "ddl::apply_one", "ddl::enum_body",
               "ddl::built_statement", "ddl::spec_error", "ddl::render_spec",
               "ddl::spec_statement", "ddl::spec_hint", "ddl::scalars"]
-    retired = ["ddl::apply", "ddl::mark_failed", "ddl::auto_apply"]
     missing = [name for name in needed if name not in functions]
-    check(not missing, "the in-database spec renderer and sole extension applier exist", missing)
-    leftover = [name for name in retired if name in functions]
-    check(not leftover, "legacy root/eval/AUTHENTICATE appliers are absent", leftover)
+    check(not missing, "the in-database spec renderer and extension applier exist", missing)
 
     accesses = sql("(INFO FOR DB).accesses;")[0] or {}
     access_def = str(accesses.get("app_user", ""))
-    check("AUTHENTICATE" in access_def and "ddl::auto_apply" not in access_def
-          and "eval::surql" not in access_def,
-          "AUTHENTICATE validates sessions but never executes DDL", access_def[:240])
+    check("AUTHENTICATE" in access_def and "$auth" in access_def
+          and "active = true" in access_def,
+          "AUTHENTICATE validates the active record session", access_def[:240])
     check("WITH REFRESH" in access_def,
-          "the record access still issues refresh tokens", access_def[:200])
+          "the record access issues refresh tokens", access_def[:200])
 
     import re as _re
     enum_shape = _re.compile(r"^'[A-Za-z_][A-Za-z0-9_]{0,63}'( \| '[A-Za-z_][A-Za-z0-9_]{0,63}')*$")

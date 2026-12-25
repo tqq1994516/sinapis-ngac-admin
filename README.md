@@ -1,6 +1,6 @@
 # SurrealDB 4.0 NGAC 后台权限管理脚手架
 
-基于 **SurrealDB 4.0.0 + SurrealKV（versioned=true&retention=90d）** 的可运行后台权限管理系统。业务接口通过 `DEFINE API` + middleware + function 实现，不依赖外部后端服务；认证只保留原生 **`RECORD access + WITH REFRESH`（JS SDK 前端）**。项目包含 NGAC 鉴权与审计、节点/策略边/资源 CRUD、类型化标签、永久与有限期授权/禁止、同步事件自动化、保留 90 天的 `VERSION` 历史快照，以及平台超管跨租户和集团管理员部分跨租户能力。运行时 `DEFINE TYPE` 只能由必需的 **Surrealism/WASM 显式 root 代理**同步执行，不保留其他提权或手工兜底通道。
+基于 **SurrealDB 4.0.0 + SurrealKV（versioned=true&retention=90d）** 的可运行后台权限管理系统。业务接口通过 `DEFINE API` + middleware + function 实现，不依赖外部后端服务；认证采用原生 **`RECORD access + WITH REFRESH`（JS SDK 前端）**。项目包含 NGAC 鉴权与审计、节点/策略边/资源 CRUD、类型化标签、永久与有限期授权/禁止、同步事件自动化、保留 90 天的 `VERSION` 历史快照，以及平台超管跨租户和集团管理员部分跨租户能力。运行时 `DEFINE TYPE` 由必需的 **Surrealism/WASM 显式 root 代理**同步执行。
 
 项目分为两部分：
 
@@ -59,7 +59,7 @@
 
 - **单一原生认证**：`DEFINE ACCESS app_user ON DATABASE TYPE RECORD ... WITH REFRESH`；JS SDK 负责注册、登录、token 恢复与续期、`revoke()` 和 `invalidate()`。
 - **Custom API 只处理业务**：所有受保护请求使用 `Authorization: Bearer <原生JWT>`，middleware 只信任 `$auth`。
-- **无自定义认证接口**：不存在 `/auth/login`、`/auth/refresh`、`/auth/logout`；`X-Access-Token` 与 `Authorization: Token` 不是回退路径。
+- **原生身份接口**：`GET /auth/me` 返回 `$auth` 对应的用户与 NGAC 上下文，`GET /auth/routes` 返回当前调用者的页面和接口清单。
 - **数据驱动的三层策略**：`route_policy`（`api:<method>:<path>` / `ui:<screen>`，mode 可为 authenticated / platform / tenant_admin / group_admin / ngac / never）由 `DEFINE API ... FOR <method> PERMISSIONS WHERE fn::route::allow('<key>')` 在每个方法上执裁；`row_scope`（ngac / tenant / all / none）决定服务函数的行范围；`field_policy`（read_role + mask/hide、write_role=none → `403 field_forbidden`）决定列掩码与可写性。三者都是表数据，改一行即生效，无需重启或部署。
 - **前端零硬编码路由**：`GET /auth/routes` 返回数据库为当前调用者裁剪出的屏幕清单，前端 `RequireRoute` / `PolicyGate` 只渲染清单里的页面与区块，直接输入 URL 也会落到「无权限」面板；导航项同样来自清单。
 - **NGAC 鉴权**：PC / UA / OA / object 节点与 ASSIGN / ASSOC / PROHIBIT 三类边；支持永久和有限期授权/禁止。
@@ -72,7 +72,7 @@
 - **权限审计**：`/ngac/explain` 返回阻塞点、缺失 PC、活跃/过期证据；`/ngac/graph` 支持平台、集团、租户作用域。
 - **CRUD**：节点、策略边和资源，包含环检测、策略对校验、引用保护和 object 节点联动。
 - **多租户**：平台超管跨租户；集团管理员可查看本集团图并配置部分跨租户策略。
-- **唯一扩展 DDL 通道**：结构化类型申请经平台超管审批后，由 `ext::ngac_ddl::apply_type()` 在 WASM 内再次解析封闭类型文法，再用受控 BINDINGS 凭据回连本实例 `/sql` 执行一条 `DEFINE TYPE OVERWRITE`；成功/失败同步写回审计。不存在 `AUTHENTICATE` 自动落库、`eval::surql` 或 root 手工 applier。
+- **扩展 DDL 通道**：结构化类型申请经平台超管审批后，由 `ext::ngac_ddl::apply_type()` 在 WASM 内再次解析封闭类型文法，再用受控 BINDINGS 凭据回连本实例 `/sql` 执行一条 `DEFINE TYPE OVERWRITE`；成功/失败同步写回审计。
 - **GraphQL 只读查询**：`/graphql` 只暴露 `gql_resource` / `gql_node` / `gql_entity_tag` 三个 `AS SELECT` 只读视图，行级 `PERMISSIONS` 复用同一套 NGAC 判定；支持字段选择、`where`/`filter`、`order`、`limit`/`start`、聚合、游标分页和 `version`，不产生任何表写入 mutation，写操作仍走 Custom API。
 
 ## 快速开始
@@ -127,7 +127,7 @@ python scripts/e2e_test.py
 | 加固预设（默认） | `--deny-arbitrary-query record,guest` + Surrealism/bucket/loopback | 可用 | 403 `The HTTP route 'graphql' is forbidden` |
 | 只读查询验证预设 | `--deny-arbitrary-query guest --allow-experimental surrealism`（不安装高权限扩展） | 只读业务与查询验证 | 可用，且只返回 NGAC 允许的行 |
 
-`ext::ngac_ddl` 是原生类型落库的**唯一执行器**。`AUTHENTICATE` 只检查 `$auth` 用户存在且 active，不再处理 DDL；项目也不需要 `--allow-eval-query`。批准时 WASM 再次解析结构化 spec 渲染出的封闭类型文法，并通过 BINDINGS 中的受控 root 凭据回连本实例 `/sql`。因此 bucket、digest、BINDINGS、loopback 网络与归档都是运行必需配置，而不是可选实验。普通 `Host::sql()` 仍继承调用者身份，RECORD 直接 DDL 会得到 `IAM error`；显式提权只发生在另一次 root HTTP 请求中。
+`ext::ngac_ddl` 是原生类型落库的**唯一执行器**。批准时 WASM 再次解析结构化 spec 渲染出的封闭类型文法，并通过 BINDINGS 中的受控 root 凭据回连本实例 `/sql`。bucket、digest、BINDINGS、loopback 网络与归档都是运行必需配置。普通 `Host::sql()` 继承调用者身份，RECORD 直接 DDL 会得到 `IAM error`；`apply_type()` 的显式提权发生在独立的 root HTTP 请求中。
 
 root HTTP 与调用者回执是两个事务。若 DDL 已提交但调用方断连，请求可能停在 `approved`；可对同一个 approve API 重试，仍然只走扩展且语句幂等。不要把高权限扩展安装到允许 RECORD 任意 `/sql` 的实例：GraphQL 的只读验证预设不安装该扩展，也不用于 DDL 管理。
 
@@ -272,7 +272,7 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 | `GET /admin/tenants`、`POST /admin/tenants` | 租户列表 / 创建 |
 | `POST /admin/users` | 创建应用用户并分配 UA |
 | `GET /admin/types/requests[?status=]` | 原生类型请求列表（超管全量，租户/集团管理员仅本作用域） |
-| `POST /admin/types/requests` | 提交 `DEFINE TYPE` 请求：body 为**结构化 spec**（`scalar`/`enum`/`record`/`array`/`option`/`set`/`union`/`object`，最多 8 层），由库内 `fn::ddl::render_spec()` 渲染，不再接受自由文本 SurrealQL（超管、租户管理员、集团管理员） |
+| `POST /admin/types/requests` | 提交 `DEFINE TYPE` 请求：body 为**结构化 spec**（`scalar`/`enum`/`record`/`array`/`option`/`set`/`union`/`object`，最多 8 层），由库内 `fn::ddl::render_spec()` 渲染（超管、租户管理员、集团管理员） |
 | `POST /admin/types/requests/:id/approve`、`.../reject` | 批准 / 驳回（仅平台超管） |
 
 ## 测试与 CI
@@ -282,7 +282,7 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 - `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照、标签递归校验、日期/引用标量、默认值、接口、selector、**类型废弃/老数据兼容/dry-run/全量迁移/失败中止与迁移审计**、原生类型请求队列和权限隔离，以及**三层策略的库内执裁**（清单因用户而异、`mode=ngac` 走图、匿名 401 而非 403、成员 403、路由开关即时生效、字段掩码/隐藏随角色变化、写守卫返回 `field_forbidden`、行范围策略切换）。
 - `python scripts/install_extension.py`：重算必需 `.surli` 的 MANIFEST digest，安装 `ext::ngac_ddl`、bucket、ABI 5 BINDINGS 和最小网络/函数能力。
 - `python scripts/verify_extension.py`：在独立 probe 实例验证普通调用者事务不会自动提权、显式 root 代理可同步建枚举/复合类型，以及注入在 HTTP 前被拒绝。
-- `python scripts/validate_types.py`：校验队列与类型注册表一致；所有 `applied` 都有对应类型且 `applied_via=extension`，手工请求都带 spec，执行语句与渲染结果一致；旧 `auto_apply/apply/mark_failed` 不存在，`AUTHENTICATE` 不含任何 DDL 逻辑，`tag_value`/`tag_kind` 覆盖全部标量。批准接口同步完成落库，登录/续期不会处理队列。
+- `python scripts/validate_types.py`：校验队列与类型注册表一致；所有 `applied` 都有对应类型且 `applied_via=extension`，手工请求都带 spec，执行语句与渲染结果一致；spec renderer、`fn::ddl::apply_one()`、原生会话校验和 `WITH REFRESH` 配置齐全，`tag_value`/`tag_kind` 覆盖全部标量。
 - `python scripts/validate_changes.py`：校验 7 张审计表的 `CHANGEFEED 90d INCLUDE ORIGINAL`、样例写入确实进入变更流，并用一次性探针表验证「更新记录旧值 JSON Patch、删除保留整行」语义。
 - `python scripts/show_changes.py --table resource --limit 20`：运维侧读取原生变更流（versionstamp / 动作 / 变更路径），支持 `--since <versionstamp|RFC3339>` 与 `--record`。
 - `python scripts/graphql_test.py`：校验 GraphQL Schema 只有只读视图与 `signIn`/`signUp`、行级可见性与 Custom API 一致、filter/aggregate/游标分页可用；在加固预设下自动记为 SKIP。默认请求 `http://127.0.0.1:18000`，验证只读预设时用 `SURREAL_URL=http://127.0.0.1:18002 python scripts/graphql_test.py`。
@@ -298,6 +298,6 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 
 ## 升级与安全说明
 
-- 工程只保留当前状态的 SurQL，不再携带历史数据迁移脚本；升级已有实例请先备份再按新 schema 重建或自行编写一次性脚本。历史只对新存储支持范围内的版本可读，切换引擎不会凭空补出旧快照；90 天保留期也只影响版本快照，不清理 `change_event` 普通记录。
+- SurQL 文件按当前 schema 幂等导入。升级已有实例请先备份，再按目标 schema 重建或编写一次性升级脚本；`VERSION` 可读取存储保留范围内的快照，90 天保留期只影响版本快照，不清理 `change_event` 普通记录。
 - 生产环境请替换演示密码、启用 TLS、修改 root 凭据，并限制 `/sql` 管理面访问。带 `ext::ngac_ddl` 的实例必须继续禁止 RECORD/GUEST 任意 `/sql`；BINDINGS 中的高权限凭据应交由受控 secret/密钥管理，`.surli` 应启用签名并进行供应链审查。root 回连是独立事务，不能用业务回滚假装撤销已提交 DDL。
 - 样例公开 SIGNUP 默认开通为 Acme 成员，仅用于演示；生产应改为邀请或管理员审核开通。

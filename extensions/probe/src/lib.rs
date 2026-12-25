@@ -11,9 +11,9 @@
 //! * called by a RECORD session → `host transaction.sql: datastore error:
 //!   IAM error: Not enough permissions to perform this action`.
 //!
-//! So the transaction export is not a privilege boundary. Runtime DDL instead
-//! uses `apply_type`: an explicit, narrowly parsed root HTTP proxy. It is the
-//! project's only materialization path; AUTHENTICATE/eval::surql are not used.
+//! So the transaction export is not a privilege boundary. Runtime DDL uses
+//! `apply_type`: an explicit, narrowly parsed root HTTP proxy and the project's
+//! only materialization path.
 
 use surrealism::{ReadWrite, Transaction, surrealism};
 
