@@ -1,6 +1,6 @@
 # SurrealDB 4.0 NGAC 后台权限管理脚手架
 
-基于 **SurrealDB 4.0.0 + SurrealKV（versioned=true&retention=90d）** 的可运行后台权限管理系统。业务接口通过 `DEFINE API` + middleware + function 实现，不依赖外部后端服务；认证只保留原生 **`RECORD access + WITH REFRESH`（JS SDK 前端）**。项目包含 NGAC 鉴权与审计、节点/策略边/资源 CRUD、类型化标签、永久与有限期授权/禁止、同步事件自动化、保留 90 天的 `VERSION` 历史快照，以及平台超管跨租户和集团管理员部分跨租户能力。
+基于 **SurrealDB 4.0.0 + SurrealKV（versioned=true&retention=90d）** 的可运行后台权限管理系统。业务接口通过 `DEFINE API` + middleware + function 实现，不依赖外部后端服务；认证只保留原生 **`RECORD access + WITH REFRESH`（JS SDK 前端）**。项目包含 NGAC 鉴权与审计、节点/策略边/资源 CRUD、类型化标签、永久与有限期授权/禁止、同步事件自动化、保留 90 天的 `VERSION` 历史快照，以及平台超管跨租户和集团管理员部分跨租户能力。运行时 `DEFINE TYPE` 只能由必需的 **Surrealism/WASM 显式 root 代理**同步执行，不保留其他提权或手工兜底通道。
 
 项目分为两部分：
 
@@ -27,7 +27,7 @@
 │   ├── 44_api_services_history.surql # VERSION 历史时间线与快照
 │   ├── 45_api_services_tags.surql  # 标签注册、写入、接口与 selector API
 │   ├── 46_graphql_readonly.surql   # GraphQL 只读视图与 $auth 派生上下文
-│   ├── 47_type_ddl.surql          # 原生类型（DEFINE TYPE）请求队列
+│   ├── 47_type_ddl.surql          # 结构化类型申请、审批与唯一扩展执行器调用
 │   ├── 48_tag_lifecycle.surql     # Tag 类型废弃、全量预检、迁移与审计
 │   ├── 50_api_routes.surql         # 38 条 DEFINE API 路由（方法级 PERMISSIONS 钩子）
 │   └── 51_api_policy_routes.surql  # /auth/routes 清单 + /admin/routes|scopes|fields 配置
@@ -37,8 +37,11 @@
 │   ├── validate_data.py            # 数据、模型和原生认证边界校验
 │   ├── e2e_test.py                 # 原生 Bearer JWT + Custom API 端到端测试
 │   ├── validate_changes.py         # 原生变更流配置与语义验证
+│   ├── install_extension.py        # 安装必需的 ext::ngac_ddl 与最小能力
+│   ├── verify_extension.py         # ABI、显式提权、调用者隔离与注入验证
 │   ├── show_changes.py             # 运维侧读取 SHOW CHANGES
 │   └── graphql_test.py             # GraphQL 只读视图、行级权限与查询能力验证
+├── extensions/probe/               # WASM 源码、构建脚本与必需 .surli 归档
 ├── frontend/
 │   ├── src/lib/surreal-auth.ts     # 原生 signup/signin/续期/revoke/invalidate
 │   ├── src/lib/custom-api.ts       # 原生 Bearer JWT + Custom API client
@@ -69,6 +72,7 @@
 - **权限审计**：`/ngac/explain` 返回阻塞点、缺失 PC、活跃/过期证据；`/ngac/graph` 支持平台、集团、租户作用域。
 - **CRUD**：节点、策略边和资源，包含环检测、策略对校验、引用保护和 object 节点联动。
 - **多租户**：平台超管跨租户；集团管理员可查看本集团图并配置部分跨租户策略。
+- **唯一扩展 DDL 通道**：结构化类型申请经平台超管审批后，由 `ext::ngac_ddl::apply_type()` 在 WASM 内再次解析封闭类型文法，再用受控 BINDINGS 凭据回连本实例 `/sql` 执行一条 `DEFINE TYPE OVERWRITE`；成功/失败同步写回审计。不存在 `AUTHENTICATE` 自动落库、`eval::surql` 或 root 手工 applier。
 - **GraphQL 只读查询**：`/graphql` 只暴露 `gql_resource` / `gql_node` / `gql_entity_tag` 三个 `AS SELECT` 只读视图，行级 `PERMISSIONS` 复用同一套 NGAC 判定；支持字段选择、`where`/`filter`、`order`、`limit`/`start`、聚合、游标分页和 `version`，不产生任何表写入 mutation，写操作仍走 Custom API。
 
 ## 快速开始
@@ -76,17 +80,21 @@
 ### 环境要求
 
 - SurrealDB **4.0.0**
-- Python 3.10+（脚本只使用标准库）
+- Python 3.10+（安装/校验扩展归档需要 `zstandard==0.23.0`，其余脚本只使用标准库）
 - Node.js 22+（前端与 JS SDK smoke）
 
 ### 启动数据库并验证
 
 ```powershell
-# 终端 1：启动启用版本化的 SurrealKV（本地数据保存在 ngac-data）
+# 终端 1：版本化 SurrealKV + 必需的扩展/bucket/loopback 能力
+$env:SURREAL_BUCKET_FOLDER_ALLOWLIST = "$PWD\extensions\probe\dist"
 surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root `
-  --log warn --deny-arbitrary-query record,guest --allow-eval-query '*'
+  --log warn --deny-arbitrary-query record,guest `
+  --allow-experimental surrealism --allow-net 127.0.0.1:18000
 
-# 终端 2：项目根目录
+# 终端 2：先安装唯一 DDL 执行器，再导入框架
+python -m pip install zstandard==0.23.0
+python scripts\install_extension.py
 python scripts\import_surql.py --reset
 python scripts\validate_data.py
 python scripts\e2e_test.py
@@ -94,9 +102,13 @@ python scripts\e2e_test.py
 
 ```bash
 # Linux / macOS
+export SURREAL_BUCKET_FOLDER_ALLOWLIST="$PWD/extensions/probe/dist"
 surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root \
-  --log warn --deny-arbitrary-query record,guest --allow-eval-query '*' &
+  --log warn --deny-arbitrary-query record,guest \
+  --allow-experimental surrealism --allow-net 127.0.0.1:18000 &
 
+python -m pip install zstandard==0.23.0
+python scripts/install_extension.py
 python scripts/import_surql.py --reset
 python scripts/validate_data.py
 python scripts/e2e_test.py
@@ -112,17 +124,19 @@ python scripts/e2e_test.py
 
 | 预设 | 启动参数 | Custom API | `/graphql`（record 用户） |
 | --- | --- | --- | --- |
-| 加固预设（默认） | `--deny-arbitrary-query record,guest --allow-eval-query '*'` | 可用 | 403 `The HTTP route 'graphql' is forbidden` |
-| 只读查询预设 | `--deny-arbitrary-query guest` | 可用 | 可用，且只返回 NGAC 允许的行 |
+| 加固预设（默认） | `--deny-arbitrary-query record,guest` + Surrealism/bucket/loopback | 可用 | 403 `The HTTP route 'graphql' is forbidden` |
+| 只读查询验证预设 | `--deny-arbitrary-query guest --allow-experimental surrealism`（不安装高权限扩展） | 只读业务与查询验证 | 可用，且只返回 NGAC 允许的行 |
 
-`--allow-eval-query '*'` 是原生类型（`DEFINE TYPE`）在库内落地的唯一前提：`eval::surql` 默认对所有人关闭（连 root 也不行），开启后仍按调用者身份判权，record 会话依旧 `IAM error`。唯一的提权执行点是 `app_user` access 的 `AUTHENTICATE` 子句（不在调用者上下文里求值），它在每个带 token 的成功请求、每次 signin 和每次 refresh 续期都会跑一次 `fn::ddl::auto_apply()`，把已批准的请求自动落成真类型——`manual` 与 `tag_type` 两条来源共用这一条通道，全程不需要 root 脚本。请求体是结构化 spec（不是 SurrealQL 文本），渲染结果确定可解析，因此不会出现"坏 DDL 锁死登录"。
+`ext::ngac_ddl` 是原生类型落库的**唯一执行器**。`AUTHENTICATE` 只检查 `$auth` 用户存在且 active，不再处理 DDL；项目也不需要 `--allow-eval-query`。批准时 WASM 再次解析结构化 spec 渲染出的封闭类型文法，并通过 BINDINGS 中的受控 root 凭据回连本实例 `/sql`。因此 bucket、digest、BINDINGS、loopback 网络与归档都是运行必需配置，而不是可选实验。普通 `Host::sql()` 仍继承调用者身份，RECORD 直接 DDL 会得到 `IAM error`；显式提权只发生在另一次 root HTTP 请求中。
 
-SurrealDB 4.0 把 `/graphql` 归入 record 用户的可执行查询能力，因此**能否用 GraphQL 由启动参数决定，而不是由 Schema 决定**。加固预设保留"客户端只能通过 Custom API 交互"的边界；需要 GraphQL 时改启动参数即可，表的 `PERMISSIONS NONE` 仍然拦住直接读表。
+root HTTP 与调用者回执是两个事务。若 DDL 已提交但调用方断连，请求可能停在 `approved`；可对同一个 approve API 重试，仍然只走扩展且语句幂等。不要把高权限扩展安装到允许 RECORD 任意 `/sql` 的实例：GraphQL 的只读验证预设不安装该扩展，也不用于 DDL 管理。
+
+SurrealDB 4.0 把 `/graphql` 归入 record 用户的可执行查询能力，因此**能否用 GraphQL 由启动参数决定，而不是由 Schema 决定**。加固预设保留"客户端只能通过 Custom API 交互"的边界；只读查询验证预设用于独立的 GraphQL 实例，基础表的 `PERMISSIONS NONE` 仍然拦住直接读表。
 
 ```powershell
 # 只读查询预设（本地 18002）
 surreal start "surrealkv://ngac-data-graphql?versioned=true&retention=90d" --bind 127.0.0.1:18002 --user root --pass root `
-  --log warn --deny-arbitrary-query guest
+  --log warn --deny-arbitrary-query guest --allow-experimental surrealism
 $env:SURREAL_URL="http://127.0.0.1:18002"
 python scripts\import_surql.py --reset
 python scripts\graphql_test.py
@@ -131,7 +145,7 @@ python scripts\graphql_test.py
 ```bash
 # Linux / macOS
 surreal start "surrealkv://ngac-data-graphql?versioned=true&retention=90d" --bind 127.0.0.1:18002 --user root --pass root \
-  --log warn --deny-arbitrary-query guest &
+  --log warn --deny-arbitrary-query guest --allow-experimental surrealism &
 SURREAL_URL=http://127.0.0.1:18002 python scripts/import_surql.py --reset
 SURREAL_URL=http://127.0.0.1:18002 python scripts/graphql_test.py
 ```
@@ -266,13 +280,15 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 - `python scripts/import_surql.py [--reset]`：按 schema → tag schema/events → NGAC/tag core → auth → services → routes → seed 顺序导入，每条都是可重复执行的当前状态。
 - `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生认证边界和标签类型/值，断言 38 条路由且**每条方法都被 `fn::route::allow()` 钩住**，并对 6 条热点权限查询断言命中声明索引（不得退化为 `TableScan`）。
 - `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照、标签递归校验、日期/引用标量、默认值、接口、selector、**类型废弃/老数据兼容/dry-run/全量迁移/失败中止与迁移审计**、原生类型请求队列和权限隔离，以及**三层策略的库内执裁**（清单因用户而异、`mode=ngac` 走图、匿名 401 而非 403、成员 403、路由开关即时生效、字段掩码/隐藏随角色变化、写守卫返回 `field_forbidden`、行范围策略切换）。
-- `python scripts/validate_types.py`：校验队列与类型注册表一致（无滞留 approved、applied 都有对应类型、每条 applied 记录了自己执行的 `DEFINE TYPE OVERWRITE ...` 语句、`applied_via` 标明是 `AUTHENTICATE` 钩子落库、手工请求都带 spec 且执行的语句就是渲染结果、库内 spec 渲染与 applier 函数齐全、access 的 `AUTHENTICATE` 钩子在位、`tag_value`/`tag_kind` 覆盖新标量）。`DEFINE TYPE` 全程无需 root 脚本：批准后下一次认证（signin 或任意已签发 token 的成功请求）即由钩子落库。
+- `python scripts/install_extension.py`：重算必需 `.surli` 的 MANIFEST digest，安装 `ext::ngac_ddl`、bucket、ABI 5 BINDINGS 和最小网络/函数能力。
+- `python scripts/verify_extension.py`：在独立 probe 实例验证普通调用者事务不会自动提权、显式 root 代理可同步建枚举/复合类型，以及注入在 HTTP 前被拒绝。
+- `python scripts/validate_types.py`：校验队列与类型注册表一致；所有 `applied` 都有对应类型且 `applied_via=extension`，手工请求都带 spec，执行语句与渲染结果一致；旧 `auto_apply/apply/mark_failed` 不存在，`AUTHENTICATE` 不含任何 DDL 逻辑，`tag_value`/`tag_kind` 覆盖全部标量。批准接口同步完成落库，登录/续期不会处理队列。
 - `python scripts/validate_changes.py`：校验 7 张审计表的 `CHANGEFEED 90d INCLUDE ORIGINAL`、样例写入确实进入变更流，并用一次性探针表验证「更新记录旧值 JSON Patch、删除保留整行」语义。
 - `python scripts/show_changes.py --table resource --limit 20`：运维侧读取原生变更流（versionstamp / 动作 / 变更路径），支持 `--since <versionstamp|RFC3339>` 与 `--record`。
 - `python scripts/graphql_test.py`：校验 GraphQL Schema 只有只读视图与 `signIn`/`signUp`、行级可见性与 Custom API 一致、filter/aggregate/游标分页可用；在加固预设下自动记为 SKIP。默认请求 `http://127.0.0.1:18000`，验证只读预设时用 `SURREAL_URL=http://127.0.0.1:18002 python scripts/graphql_test.py`。
 - `cd frontend; npm run lint; npm run build`：前端 TypeScript、ESLint 与生产构建。
 - `cd frontend; npm run test:sdk`：真实 SDK 注册、`WITH REFRESH` token 对、`$auth`、NGAC、资源、封装登出和 revoked refresh 重放失败。
-- GitHub Actions 在 Runner 临时目录启动 **versioned SurrealKV + `retention=90d`**，执行相同的数据、历史、标签与前端验证；`graphql` 作业单独用只读查询预设启动 18003 并运行 GraphQL 套件。
+- GitHub Actions 在 Runner 临时目录启动 **versioned SurrealKV + `retention=90d`**，安装必需扩展，并用隔离 probe 实例验证权限边界，再执行相同的数据、历史、标签与前端验证；`graphql` 作业单独用不安装高权限扩展的只读查询预设启动 18003 并运行 GraphQL 套件。
 
 ## GitHub Pages
 
@@ -283,5 +299,5 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 ## 升级与安全说明
 
 - 工程只保留当前状态的 SurQL，不再携带历史数据迁移脚本；升级已有实例请先备份再按新 schema 重建或自行编写一次性脚本。历史只对新存储支持范围内的版本可读，切换引擎不会凭空补出旧快照；90 天保留期也只影响版本快照，不清理 `change_event` 普通记录。
-- 生产环境请替换演示密码、启用 TLS、修改 root 凭据，并限制 `/sql` 管理面访问。
+- 生产环境请替换演示密码、启用 TLS、修改 root 凭据，并限制 `/sql` 管理面访问。带 `ext::ngac_ddl` 的实例必须继续禁止 RECORD/GUEST 任意 `/sql`；BINDINGS 中的高权限凭据应交由受控 secret/密钥管理，`.surli` 应启用签名并进行供应链审查。root 回连是独立事务，不能用业务回滚假装撤销已提交 DDL。
 - 样例公开 SIGNUP 默认开通为 Acme 成员，仅用于演示；生产应改为邀请或管理员审核开通。

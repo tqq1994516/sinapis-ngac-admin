@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
-"""End-to-end check of the Surrealism extension chain against a live server.
+"""Verify the Surrealism extension chain against an explicitly enabled server.
 
-Not part of `ci.yml`: it needs a server started with `--allow-experimental
-surrealism` and `SURREAL_BUCKET_FOLDER_ALLOWLIST`, which is a different launch
-profile from the one the main test job uses. Run it by hand:
+This is intentionally separate from `ci.yml`: the server must be started with
+`--allow-experimental surrealism`, a file-bucket allowlist and `--allow-net` for
+the loopback root proxy. Build/copy `ngac_ext_probe.surli` into the bucket first:
 
     python scripts/verify_extension.py --url http://127.0.0.1:18012 \
         --bucket C:\\Users\\chenxu.tian\\AppData\\Local\\Temp\\surli-buckets
 
-What it asserts, in order:
-  1. the .surli archive's own MANIFEST reproduces the DIGEST it is defined with
-     (a stale archive is the most common way this silently breaks);
-  2. `DEFINE EXTENSION` succeeds and a pure export returns the expected value;
-  3. a transaction export can run DDL **as root** — the type really shows up;
-  4. the same export called from a RECORD session is refused with `IAM error`,
-     i.e. the extension does not raise the caller's authority.
+Assertions:
+  1. the archive MANIFEST reproduces the DIGEST used by DEFINE EXTENSION;
+  2. a pure export returns the expected value;
+  3. a transaction export executes DDL for root;
+  4. the same transaction export is refused for a RECORD session (no implicit
+     privilege escalation);
+  5. the explicit root HTTP proxy synchronously creates enum and composite
+     types even when its caller is a RECORD session;
+  6. statement injection is rejected by the guest before the HTTP request.
 
-Exit code 0 only when all four hold. Uses the standard library plus `zstandard`
-(the latter only to recompute the digest; pass --digest to skip that).
+The fifth assertion is a security warning, not a recommendation to expose the
+extension directly. Production callers must go through a restrictive Custom
+API; arbitrary SQL and root credentials must never reach the frontend.
+
+Requires the standard library plus `zstandard` (or pass --digest).
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ import os
 import sys
 import tarfile
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ap = argparse.ArgumentParser()
@@ -45,6 +51,7 @@ ap.add_argument("--digest", default="", help="skip recomputation and use this di
 args = ap.parse_args()
 
 URL = args.url.rstrip("/")
+NET_TARGET = urllib.parse.urlsplit(URL).netloc
 ARCHIVE = os.path.join(args.bucket, args.file)
 failures: list[str] = []
 
@@ -61,9 +68,7 @@ def post_sql(text: str, token: str | None = None, root: bool = True) -> list[dic
         headers["Authorization"] = f"Basic {auth}"
     elif token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(
-        URL + "/sql", data=text.encode(), headers=headers, method="POST"
-    )
+    req = urllib.request.Request(URL + "/sql", data=text.encode(), headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             return json.loads(resp.read().decode())
@@ -72,9 +77,7 @@ def post_sql(text: str, token: str | None = None, root: bool = True) -> list[dic
 
 
 def post_signup(payload: dict) -> dict:
-    # `Accept` is not optional here: without it the 4.0 server answers 200 with
-    # an empty body (content negotiation picks no serializer), and the token
-    # silently disappears.
+    # Without Accept, the 4.0 server can return an empty 200 response here.
     req = urllib.request.Request(
         URL + "/signup",
         data=json.dumps(payload).encode(),
@@ -86,7 +89,6 @@ def post_signup(payload: dict) -> dict:
 
 
 def one(text: str, **kwargs) -> dict:
-    """Run one statement and return its single response object."""
     out = post_sql(text, **kwargs)
     if not out:
         raise RuntimeError("empty response")
@@ -105,9 +107,7 @@ def archive_digest(path: str) -> str:
     try:
         import zstandard  # noqa: PLC0415
     except ImportError:
-        raise SystemExit(
-            "zstandard not installed (pip install zstandard) or pass --digest"
-        ) from None
+        raise SystemExit("zstandard not installed (pip install zstandard) or pass --digest") from None
     with open(path, "rb") as fh:
         raw = zstandard.ZstdDecompressor().decompress(fh.read(), max_output_size=64 << 20)
     with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
@@ -117,45 +117,56 @@ def archive_digest(path: str) -> str:
         return "sha256:" + hashlib.sha256(member.read()).hexdigest()
 
 
+def types() -> dict:
+    return (one("INFO FOR DB;").get("result") or {}).get("types") or {}
+
+
 print(f"archive   {ARCHIVE}")
 digest = archive_digest(ARCHIVE)
 print(f"digest    {digest}")
-
+print(f"endpoint  {URL} (root HTTP proxy target {NET_TARGET})")
 bucket_dir = args.bucket.replace("\\", "/")
 
-# Create the sandbox NS/DB first: with a Surreal-NS/DB header pointing at a
-# database that does not exist yet, every statement in the batch fails.
+# Create the sandbox NS/DB first; statements using missing NS/DB headers fail.
 post_sql(
     f"DEFINE NAMESPACE IF NOT EXISTS {args.ns};"
     f" USE NS {args.ns}; DEFINE DATABASE IF NOT EXISTS {args.db};",
     root=True,
 )
 
+q = json.dumps  # JSON strings are valid SurrealQL string literals too.
 setup = f"""
 REMOVE EXTENSION IF EXISTS ext::probe;
 REMOVE BUCKET IF EXISTS modules;
 DEFINE BUCKET modules BACKEND "file://{bucket_dir}";
 DEFINE EXTENSION ext::probe FROM f"modules:/{args.file}" DIGEST "{digest}"
-  UNSIGNED CAPABILITIES {{ queries: true, write: true }};
+  UNSIGNED
+  BINDINGS {{
+    endpoint: {q(URL)}, ns: {q(args.ns)}, db: {q(args.db)},
+    root_user: {q(args.user)}, root_pass: {q(args.password)}
+  }}
+  CAPABILITIES {{
+    queries: true, write: true,
+    functions: ["http::post"], net: [{q(NET_TARGET)}]
+  }};
 """
-setup_errors = [
-    str(resp.get("result"))[:200] for resp in post_sql(setup) if resp.get("status") != "OK"
-]
-check("define extension", not setup_errors, "; ".join(setup_errors))
+setup_errors = [str(r.get("result"))[:300] for r in post_sql(setup) if r.get("status") != "OK"]
+check("define ABI 5 extension with bindings, function and net capabilities", not setup_errors, "; ".join(setup_errors))
+if setup_errors:
+    print("\n1 check failed; extension setup did not complete")
+    sys.exit(1)
 
-# 2. pure export
+# Pure computation needs no privilege and must still work with ABI 5 bindings.
 r = one("RETURN ext::probe::add(40, 2);")
 check("pure export add(40,2) == 42", r.get("result") == 42, str(r))
 
-# 3. DDL as root through the extension's own transaction handle
+# Host transaction SQL inherits the caller's authority.
 one('RETURN ext::probe::sql("DEFINE TYPE probe_x AS string;");')
-info = one("INFO FOR DB;").get("result") or {}
-check("root can DEFINE TYPE through extension", "probe_x" in (info.get("types") or {}))
+check("root can DEFINE TYPE through caller transaction", "probe_x" in types())
 
-# 4. same call from a RECORD session must be refused
 access_errors = [
-    str(resp.get("result"))[:200]
-    for resp in post_sql(
+    str(r.get("result"))[:300]
+    for r in post_sql(
         """
     REMOVE ACCESS IF EXISTS ext_probe_user ON DATABASE;
     DEFINE ACCESS ext_probe_user ON DATABASE TYPE RECORD
@@ -164,7 +175,7 @@ access_errors = [
       DURATION FOR SESSION 15m;
     """
     )
-    if resp.get("status") != "OK"
+    if r.get("status") != "OK"
 ]
 check("define record access", not access_errors, "; ".join(access_errors))
 try:
@@ -173,11 +184,40 @@ try:
     ).get("token")
 except Exception as exc:  # noqa: BLE001
     token = None
-    check("record signup", False, str(exc)[:200])
+    check("record signup", False, str(exc)[:300])
+
 if token:
     r = one('RETURN ext::probe::sql("DEFINE TYPE probe_y AS string;");', token=token, root=False)
     refused = r.get("status") == "ERR" and "IAM error" in str(r.get("result"))
-    check("record session refused on DDL (no escalation)", refused, str(r)[:200])
+    check("RECORD transaction DDL is refused (no implicit escalation)", refused, str(r)[:300])
+    check("refused transaction DDL did not create probe_y", "probe_y" not in types())
+
+    # Explicit root proxy: this deliberately crosses the privilege boundary.
+    r = one(
+        'RETURN ext::probe::apply_type("t_record_status", "\'new\' | \'done\'");',
+        token=token,
+        root=False,
+    )
+    check("RECORD caller reaches only the explicit root type proxy", str(r.get("result", "")).startswith("OK "), str(r)[:300])
+    check("root proxy synchronously materialized t_record_status", "t_record_status" in types())
+
+    composite = "{ code: string, stage: \'low\' | \'high\', owner: option<record<ext_probe_user>> }"
+    r = one(
+        f'RETURN ext::probe::apply_type("t_record_payload", {json.dumps(composite)});',
+        token=token,
+        root=False,
+    )
+    check("root proxy accepts the complete composite type grammar", str(r.get("result", "")).startswith("OK "), str(r)[:300])
+    check("composite t_record_payload was materialized", "t_record_payload" in types())
+
+    r = one(
+        'RETURN ext::probe::apply_type("t_bad", "string; CREATE ext_probe_user SET name = \'hacked\'");',
+        token=token,
+        root=False,
+    )
+    rejected = str(r.get("result", "")).startswith("ERR ") and "unsafe type body" in str(r.get("result"))
+    check("root proxy rejects statement injection before HTTP", rejected, str(r)[:300])
+    check("injected type was not created", "t_bad" not in types())
 
 if failures:
     print(f"\n{len(failures)} check(s) failed")

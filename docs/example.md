@@ -504,42 +504,41 @@ curl -sS -X PUT "$BASE/tags/entity/resource/res_acme_handbook/confidence" \
 ```
 
 ```bash
-# 租户管理员提交一个原生类型请求：body 是结构化 spec，不是 SurrealQL 文本
+# 租户管理员提交一个原生类型请求：名称使用受控前缀，body 是结构化 spec
 curl -sS -X POST "$BASE/admin/types/requests" \
   -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
-  -d '{"name":"acme_env","spec":{"kind":"enum","cases":["dev","stage","prod"]},"reason":"acme 环境枚举"}'
+  -d '{"name":"tag_acme_env","spec":{"kind":"enum","cases":["dev","stage","prod"]},"reason":"acme 环境枚举"}'
 
 # 复用同一个 spec 也能拼出复合类型：库内 fn::ddl::render_spec() 渲染成
 #   { code: string, stage: 'low' | 'high' }
 curl -sS -X POST "$BASE/admin/types/requests" \
   -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
-  -d '{"name":"acme_ticket","spec":{"kind":"object","fields":{
+  -d '{"name":"t_acme_ticket","spec":{"kind":"object","fields":{
         "code":{"kind":"scalar","name":"string"},
         "stage":{"kind":"enum","cases":["low","high"]}}}}'
 
-# 自由文本会被拒：没有 eval 前的解析风险，也就没有"坏 DDL 锁死登录"的可能
+# 自由文本在申请侧即被拒绝；执行前 WASM 还会再做一次完整文法校验
 curl -sS -X POST "$BASE/admin/types/requests" \
   -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
-  -d '{"name":"acme_bad","body":"'"'"'a'"'"' | '"'"'b'"'"'"}'   # -> 400 invalid_type_spec
+  -d '{"name":"t_acme_bad","body":"'"'"'a'"'"' | '"'"'b'"'"'"}'   # -> 400 invalid_type_spec
 
-# 平台超管审批（只有它能决策）
+# 平台超管审批：响应返回前，ext::ngac_ddl 已同步执行 DEFINE TYPE
 curl -sS -X POST "$BASE/admin/types/requests/<request_id>/approve" \
   -H "Authorization: Bearer $SUPER" -H 'Content-Type: application/json' -d '{"note":"ok"}'
+# 成功：status=applied, applied_via=extension
+# 失败：HTTP 502 ddl_extension_apply_failed，并留下 status=failed 的错误回执
 
-# 落库在数据库内部完成：下一次认证触发 app_user access 的 AUTHENTICATE 子句，
-# 由 fn::ddl::auto_apply() 渲染并执行 DEFINE TYPE。没有任何 root 脚本/外部进程：
-curl -sS "$BASE/auth/me" -H "Authorization: Bearer $SUPER"
 curl -sS -X POST "$ORIGIN/sql" -u root:root -H "Surreal-NS: ngac" -H "Surreal-DB: main" \
   -H 'Content-Type: text/plain' --data-binary 'RETURN (SELECT name, status, applied_via, applied_definition FROM type_ddl);'
 ```
 
 ```bash
-# 审批后可用：枚举按声明顺序排序，可读值列表
+# 审批后立即可用：枚举按声明顺序排序，可读值列表
 curl -sS -X POST "$ORIGIN/sql" -u root:root -H "Surreal-NS: ngac" -H "Surreal-DB: main" \
-  -H 'Content-Type: text/plain' --data-binary 'RETURN enum::values("acme_env");'
+  -H 'Content-Type: text/plain' --data-binary 'RETURN enum::values("tag_acme_env");'
 ```
 
-`tag_type` 注册 `kind = "enum"` 时会由 `type_ddl_from_tag_type` 事件自动登记一条候选请求（例如 seed 的 `core:region@1` 会生成 `tag_core_region_v1 AS 'nanjing' | 'shanghai' | 'beijing'`），审批后同样由 `AUTHENTICATE` 钩子落库——手工 `manual` 请求和自动枚举请求走的是同一条通道。这个钩子在每个带 token 的成功请求、每次 signin 和每次 refresh 续期都会求值一次（空队列时整请求约 2–8 ms），并且只把两类语句交给 `eval::surql`：spec 渲染结果、匹配 `fn::ddl::enum_body()` 的机器枚举体。形状不符的手工行只会被标成 `failed / auto_apply_unsafe_body` 或 `failed / auto_apply_missing_spec`。
+`tag_type` 注册 `kind = "enum"` 时会由 `type_ddl_from_tag_type` 事件自动登记候选请求（例如 seed 的 `core:region@1` 会生成 `tag_core_region_v1 AS 'nanjing' | 'shanghai' | 'beijing'`）。手工 `manual` 与自动 `tag_type` 请求都在审批时同步调用 `ext::ngac_ddl::apply_type()`；WASM 完整解析 name/body 后，通过受控 root BINDINGS 回连本实例 `/sql`，只执行一条 `DEFINE TYPE OVERWRITE`。`AUTHENTICATE` 不处理队列，登录或 refresh 不会产生隐藏 DDL。若回执未完成而请求停在 `approved`，可重试同一个 approve API；重试仍走同一扩展且语句幂等，没有第二执行器。
 
 ### 5.12 标签类型废弃与迁移
 
@@ -725,24 +724,34 @@ curl -sS -X POST "$BASE/admin/scopes" -H "Authorization: Bearer $su" -H 'Content
 需要 `surreal` 4.0.0 二进制（Windows 为 `surreal-v4.0.0.windows-amd64.exe`；Linux 为 `surreal-v4.0.0.linux-amd64.tgz` 解压出的 `surreal`）。
 
 ```powershell
-# PowerShell（Windows）
+# PowerShell（Windows）：bucket、Surrealism 与 loopback 是必需配置
+$env:SURREAL_BUCKET_FOLDER_ALLOWLIST = "$PWD\extensions\probe\dist"
 surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root `
-  --log warn --deny-arbitrary-query record,guest --allow-eval-query '*'
+  --log warn --deny-arbitrary-query record,guest `
+  --allow-experimental surrealism --allow-net 127.0.0.1:18000
 
-# 另开一个终端进入项目根目录
+# 另开一个终端进入项目根目录：先装扩展，再导入框架
+python -m pip install zstandard==0.23.0
+python scripts\install_extension.py
 python scripts\import_surql.py          # 如需清空重建：python scripts\import_surql.py --reset
 python scripts\validate_data.py         # 数据、模型与原生认证边界校验
-python scripts\e2e_test.py              # 原生 Bearer JWT 端到端验证
+python scripts\e2e_test.py              # 原生 Bearer JWT + 同步扩展 DDL 端到端验证
+python scripts\validate_types.py        # 只存在 extension 成功回执，无旧兜底函数
 ```
 
 ```bash
 # Bash（Linux/macOS）
+export SURREAL_BUCKET_FOLDER_ALLOWLIST="$PWD/extensions/probe/dist"
 surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root \
-  --log warn --deny-arbitrary-query record,guest --allow-eval-query '*' &
+  --log warn --deny-arbitrary-query record,guest \
+  --allow-experimental surrealism --allow-net 127.0.0.1:18000 &
 
+python -m pip install zstandard==0.23.0
+python scripts/install_extension.py
 python scripts/import_surql.py
 python scripts/validate_data.py
 python scripts/e2e_test.py
+python scripts/validate_types.py
 python scripts/validate_changes.py
 ```
 
@@ -759,6 +768,7 @@ python scripts/validate_changes.py
 - CRUD：节点增删改查与重复/非法 kind/受保护节点；ASSIGN/ASSOC/PROHIBIT 永久与有限期创建、重复冲突、非法策略对、非法 `until`、删除、节点引用保护；租户管理员跨租户边 403；集团管理员集团级节点与部分跨租户 ASSOC。
 - 资源：创建生成无连字符 object id、同步事件更新节点、读/更新/删除、Alice 创建与删除边界、Bob prohibition 拒绝、列表 NGAC 过滤、Globex/Acme 隔离、集团共享资源。
 - 事件与历史：资源 v1/v2 快照、object 独立时间线、ASSIGN 创建/删除及删除前快照、资源删除后追溯、轻量边自动清理、普通用户与跨租户 403、非法表/时间参数 400。
+- 原生类型：结构化 spec、租户/集团申请与超管审批、WASM 同步落库复合类型和自动枚举、`applied_via=extension`、SQL 注入拒绝、失败回执、同路径重试，以及登录/普通请求绝不处理 DDL、旧兜底函数不存在。
 - 类型化标签：类型注册权限、禁止 `result/int`、record 可选/未知/必填字段、所有复合类型正反向值、显式 `null`、合并策略、接口预检/默认值/分离、selector 数值与 variant case 查询、跨租户和 NGAC 读权限过滤。
 - 检索：BM25 命中与分数、CJK 二字子串、租户作用域、跨租户与 PROHIBIT 过滤、短查询/越界 limit/未知租户 400·404、写后即时可搜、改正文后旧词消失新词命中、删除后掉出索引。
 - 管理：集团/租户/用户开通、重复冲突、角色列表作用域、新租户管理员原生登录并管理本租户、跨租户用户开通拒绝和超管跨租户节点。

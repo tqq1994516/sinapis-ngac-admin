@@ -1,4 +1,4 @@
-# Generated for `surrealism = 0.7.0` / `surrealdb-types = 4.0.0`, ABI 4.
+# Generated for `surrealism = 0.7.0` / `surrealdb-types = 4.0.0`, ABI 5.
 #
 # The `args`/`returns` blobs are the hex of the encoded WIT parameter list and
 # return kind, produced by `surrealdb_types::encode_argument_list` and
@@ -38,3 +38,13 @@ returns_text = "string"
 writeable = true
 declares_transaction = true
 comment = "Run one statement through the caller's transaction."
+
+[[functions]]
+name = "apply_type"
+args = "0c00000000000600080004000600000004000000020000003800000004000000d8ffffff1800000004000000d0ffffff0000000c04000000c8ffffff04000000626f64790000000008000c000400080008000000240000000c00000008000c0007000800080000000000000c080000000400040004000000040000006e616d6500000000"
+returns = "0c00000008000c0007000800080000000000000c080000000400040004000000"
+args_text = ["name: string", "body: string"]
+returns_text = "string"
+writeable = true
+declares_transaction = true
+comment = "Parse the closed type grammar and execute one DDL through root-authenticated HTTP."

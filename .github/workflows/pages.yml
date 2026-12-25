@@ -8,6 +8,7 @@ on:
       - "framework/**"
       - "example/**"
       - "scripts/**"
+      - "extensions/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -57,6 +58,9 @@ jobs:
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
+      - name: Install archive inspection dependency
+        run: python -m pip install zstandard==0.23.0
+
       - name: Install SurrealDB ${{ env.SURREAL_VERSION }}
         run: |
           set -euo pipefail
@@ -70,13 +74,15 @@ jobs:
       - name: Start temporary versioned SurrealKV with 90-day retention
         run: |
           set -euo pipefail
+          export SURREAL_BUCKET_FOLDER_ALLOWLIST="$GITHUB_WORKSPACE/extensions/probe/dist"
           nohup surreal start "surrealkv://${RUNNER_TEMP}/sinapis-ngac-versioned?versioned=true&retention=90d" \
             --bind 127.0.0.1:18000 \
             --user "$SURREAL_USER" \
             --pass "$SURREAL_PASS" \
             --log warn \
             --deny-arbitrary-query record,guest \
-            --allow-eval-query '*' \
+            --allow-experimental surrealism \
+            --allow-net 127.0.0.1:18000 \
             > surreal.log 2>&1 &
           echo $! > surreal.pid
 
@@ -93,6 +99,9 @@ jobs:
             cat surreal.log >&2
             exit 1
           fi
+
+      - name: Install the mandatory Surrealism DDL executor
+        run: python scripts/install_extension.py
 
       - name: Import framework and sample data
         run: python scripts/import_surql.py

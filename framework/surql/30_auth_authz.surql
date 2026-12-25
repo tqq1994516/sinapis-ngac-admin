@@ -43,21 +43,15 @@ DEFINE ACCESS OVERWRITE app_user ON DATABASE TYPE RECORD
         AND active = true
         AND crypto::argon2::compare(password_hash, $password)
   )
-  -- AUTHENTICATE is the only place in the language where a database-side hook
-  -- runs with system (root) privileges on behalf of a record user: it is
-  -- evaluated on every authenticated request, outside the caller's capability
-  -- set. That makes it the in-database substitute for "a root session has to
-  -- come along and run the DDL" -- see fn::ddl::auto_apply() in 47_type_ddl.surql.
-  -- A SIGNIN clause cannot do this: DDL inside SIGNIN fails the whole signin.
-  -- Clause order matters in 4.0.0: WITH REFRESH and DURATION must come before
-  -- AUTHENTICATE ("Parse error: Unexpected token `WITH`, expected Eof" otherwise).
+  -- AUTHENTICATE is used only for session/account validity. Runtime DDL never
+  -- runs here: the sole execution path is the approved Custom API request
+  -- calling ext::ngac_ddl::apply_type (see 47_type_ddl.surql).
   WITH REFRESH
   DURATION FOR GRANT 30d, FOR TOKEN 15m, FOR SESSION 30d
   AUTHENTICATE (
     SELECT * FROM app_user
       WHERE id = $auth
         AND active = true
-        AND fn::ddl::auto_apply() >= 0
   );
 
 -- ---------------------------------------------------------------------------

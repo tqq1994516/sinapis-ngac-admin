@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 # Pinned to the SDK/ABI the 4.0.0 server knows (ABI 4/5). Bumping either crate
 # changes the exports manifest's Kind blobs, so exports.toml must be regenerated.
 surrealism = "=0.7.0"

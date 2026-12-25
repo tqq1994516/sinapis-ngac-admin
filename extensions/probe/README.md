@@ -1,163 +1,107 @@
-# `extensions/probe` — Surrealism 扩展链路的最小可运行样本
+# Surrealism 扩展：唯一运行时 DDL 执行器
 
-这个目录存在的唯一目的，是把「SurrealDB 4.0 的 Surrealism 扩展到底能不能用、能不能当提权点」
-从文档推测变成可复现的实测。结论先放这里，步骤在下面。
+本目录包含主框架必需的 Surrealism/WASM 归档。主实例将它定义为 `ext::ngac_ddl`，由 `fn::ddl::apply_one()` 调用 `apply_type(name, body)`。**运行时 `DEFINE TYPE` 只能经这条显式 root 代理执行；没有 `AUTHENTICATE` 自动落库、`eval::surql`、root 手工 applier 或其他兜底通道。**
 
-| 问题 | 实测结果（4.0.0 for windows on x86_64） |
+## 权限模型与调用链
+
+| 链路 | 4.0.0 实测结果 |
 | --- | --- |
-| 扩展能不能被加载并调用 | 能。`ext::probe::add(2,3)` → `5`，`ext::probe::hello("ngac")` → `'hello, ngac'` |
-| 扩展里能不能执行 DDL | 能。`ext::probe::sql("DEFINE TYPE probe_x AS string;")` 之后 `INFO FOR DB` 的 `types` 里出现 `probe_x` |
-| 那是不是就能让普通用户借扩展建类型 | 不能。同一个导出，换成 RECORD 会话调用 → `IAM error: Not enough permissions to perform this action` |
-| 那它的权限是谁的 | 调用者的。`Host::sql()` 走 `Context::new_child_with_capabilities(&self.ctx, …)`，`enter_extension()` 只递增嵌套深度，不换身份 |
+| 纯计算 | `add(2,3) = 5`，`hello("ngac") = "hello, ngac"` |
+| 调用者事务 `sql(...)` | root 可以执行 DDL；RECORD 得到 `IAM error`。`Host::sql()` 继承调用者身份，不会自动提权 |
+| 显式 root 代理 `apply_type(...)` | WASM 从 ABI 5 `BINDINGS` 读取 endpoint、NS/DB 和 root 凭据，经宿主 `http::post` 请求同一实例 `/sql`，同步执行一条受限 `DEFINE TYPE OVERWRITE` |
+| 注入拦截 | 第二条语句、非法名称、坏泛型、坏 object 或未知类型在 WASM 内返回 `ERR`，不会发出 root HTTP 请求 |
 
-所以对这个项目而言：**扩展是「计算」的容器，不是「授权」的跳板**。运行时的类型落库仍然只能放在
-`AUTHENTICATE` 钩子里（全库唯一在调用者身份之外求值的位置），route/row/field 三层的判定继续留在
-SurrealQL 函数里 —— 可审计、可版本化、能进 `CHANGEFEED`，这些都是扩展给不了的。
+主框架的实际链路是：
 
-## 归档里有什么
-
+```text
+管理员提交结构化 spec
+  → 平台超管审批
+  → Custom API / fn::ddl::decide()
+  → fn::ddl::apply_one() 再次检查 platform_admin
+  → ext::ngac_ddl::apply_type(name, body)
+  → WASM 再次解析完整封闭类型文法
+  → root Basic Auth 回连本实例 /sql
+  → DEFINE TYPE OVERWRITE ...
+  → 同步写回 applied / failed 和 applied_definition
 ```
+
+批准接口只有在类型已落库后才返回 `applied`。失败返回 `502 ddl_extension_apply_failed`，并保留 `failed` 回执；登录、刷新 token 和普通业务请求都不会处理 DDL。
+
+## 支持的类型文法
+
+`apply_type` 不是只检查分号，而是递归下降解析并完整消费输入：
+
+- `scalar`：`string / bool / int / float / decimal / number / datetime / duration / bytes / uuid / ulid / any`
+- `enum`：`'draft' | 'live'` 形式的有序字符串字面量联合
+- `record<...>`、`array<...>`、`set<...>`、`option<...>`：支持可选长度/数值参数与嵌套
+- `union`：`|` 联合
+- `object`：`{ field: type, optional: option<type> }`
+
+名称只允许 `^(t_|g_|tag_)[a-z0-9_]{1,60}$`，并拒绝内置类型名。SurQL renderer 与 WASM parser 使用同一套封闭词汇，形成提交侧和执行侧双重校验。该函数不接受表名、字段名、完整 DDL 或任意 SurrealQL。
+
+## 文件与产物
+
+```text
 extensions/probe/
-├── Cargo.toml           # cdylib，钉死 surrealism =0.7.0 / surrealdb-types =4.0.0 / 同名 derive
-├── src/lib.rs           # add / hello / sql 三个导出
-├── package.toml         # 落在 .surli 内 surrealism/package.toml
-├── exports.toml         # 落在 .surli 内 surrealism/exports.toml（Kind 的 hex 是契约的一部分）
-├── build.ps1            # 一条命令：编译 → 剥 init → 暂存 → 打包
-├── strip_init.py        # 删组件层 `init` 导出并 validate
-├── pack_surli.py        # 手打包：zstd tar + MANIFEST，打印 DIGEST
-└── README.md
+├── Cargo.toml / Cargo.lock  # 钉死 Surrealism 与 SurrealDB 类型依赖
+├── src/lib.rs               # add / hello / sql / apply_type 导出
+├── src/root_ddl.rs          # 类型 parser、BINDINGS、root HTTP 代理与单元测试
+├── package.toml             # ABI 5、BINDINGS、函数和网络能力声明
+├── exports.toml             # 组件导出 ABI 契约
+├── build.ps1                # 编译 → 剥 init → 暂存 → 打包
+├── strip_init.py            # 删除组件层 init 导出并 validate
+├── pack_surli.py            # zstd tar + MANIFEST + digest
+└── dist/ngac_ext_probe.surli # 主框架必需、随仓库追踪的运行归档
 ```
 
-## 一条命令出归档
+当前归档 digest 为 `sha256:266de7044b56cd121c6f596b3d1028864d9a22cf48784c61f6f05a96db04fa68`。修改 Rust、ABI、导出签名或 package 后必须重新构建并使用新 digest，不能复用旧值。
 
-```powershell
-pwsh extensions/probe/build.ps1 -WasmTools C:\tools\wasm-tools.exe
-```
-
-它做的是下面第 1–3 步，产出 `dist/ngac_ext_probe.surli` 并打印 `digest`。构建是确定性的：
-同样的源码与版本重编，`digest` 稳定为 `sha256:9c16d7ad7c1cdb9b00aed327b0dccb2bcf52c95d884f36373e1bda0dae42f851`。
-
-## 五步跑通（手工版）
-
-### 1. 编译 guest 组件
-
-目标是 `wasm32-wasip2`（组件模型），不是 `wasm32-wasip1`。
+## 构建
 
 ```powershell
 rustup target add wasm32-wasip2
-$env:RUSTC = "$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\rustc.exe"
-rustup run stable cargo build --release --target wasm32-wasip2
+pwsh extensions/probe/build.ps1 -WasmTools C:\tools\wasm-tools.exe
+cargo test --manifest-path extensions/probe/Cargo.toml --target x86_64-pc-windows-msvc
 ```
 
-两个坑，都会以看不懂的方式失败：
+目标是 `wasm32-wasip2`，不是 `wasm32-wasip1`。stock 4.0 要求预初始化组件；`build.ps1` 使用 `strip_init.py` 删除组件层对外 `init` 导出，再执行 `wasm-tools parse` 和 `validate`。最终 `.surli` 是 zstd 压缩 tar，`MANIFEST` 的 SHA-256 就是 `DEFINE EXTENSION ... DIGEST` 的值。
 
-* **必须钉 `RUSTC`**。机器上如果还有独立安装的 rustc（例如 `C:\Program Files\Rust stable MSVC`），
-  cargo 会用 PATH 里那个去编 `wasm32-wasip2`，报 `can't find crate for 'core'`。
-* **先清 `target/`**。换工具链后残留的 rlib 会触发 `E0514: found crate compiled by an incompatible
-  version of rustc`。
+## 主实例安装
 
-产物校验：magic `00 61 73 6d`，版本字节 `0d 00 01 00`（组件），字符串表里含 `surrealism:extension`。
-
-### 2. 剥掉组件层的 `init` 导出
-
-stock 二进制拒绝未预初始化的组件：
-
-```
-the component still exports 'init', so it was not pre-initialised; rebuild it with 'surreal ext build'
-```
-
-判断在 `surrealism/runtime/src/runtime.rs`（`comp.get_export_index(None, "init")`）。官方的
-`surreal ext build` 会跑一次 `init` 并把内存快照写回，同时删掉这个导出；这里没有 CLI，就手工删。
-
-组件里 `"init"` 出现三处，**只删第三处**：
-
-```
-;; 1) 核心模块内的定义        —— 留着
-(export "init" (func $init))
-;; 2) 组件层的 alias           —— 留着
-(alias core export $main "init" (core func $init))
-;; 3) 组件层的对外导出        —— 删掉这一整行
-(export $"#func36 init" (@name "init") (func $init))
-```
-
-删错第 1 处会让第 2 处悬空，`wasm-tools validate` 报 `core instance N has no export named 'init'`，
-wasmtime 直接 `failed to parse WebAssembly module`。正确删完后 `validate` 退出码 0。
+服务必须启用 Surrealism、file bucket 目录白名单和本实例 loopback 网络：
 
 ```powershell
-wasm-tools print mod.wasm -o mod.wat
-python extensions/probe/strip_init.py --wat mod.wat --wasm mod_stripped.wasm `
-  --wasm-tools C:\tools\wasm-tools.exe
+$env:SURREAL_BUCKET_FOLDER_ALLOWLIST = "$PWD\extensions\probe\dist"
+surreal start "surrealkv://ngac-data?versioned=true&retention=90d" `
+  --bind 127.0.0.1:18000 --user root --pass root --log warn `
+  --deny-arbitrary-query record,guest `
+  --allow-experimental surrealism --allow-net 127.0.0.1:18000
+
+python -m pip install zstandard==0.23.0
+python scripts/install_extension.py
+python scripts/import_surql.py --reset
 ```
 
-`strip_init.py` 只删组件层那一行，然后自己跑 `wasm-tools parse` 与 `wasm-tools validate`：
-组件层没有恰好一条匹配时会直接拒绝（0 条说明 SDK 已经换了行为，2 条说明结构变了），
-比手工删安全。
+`install_extension.py` 从归档重新计算 digest，定义 `ngac_modules` bucket 和 `ext::ngac_ddl`，注入 BINDINGS，并只开放 `http::post` 与目标 loopback 网络。扩展未安装、bucket 不可读、digest 不匹配或网络未放行时，DDL 会失败；系统不会切换到其他执行器。
 
-### 3. 打包
+`--deny-arbitrary-query record,guest` 是带高权限代理实例的必要边界。若允许 RECORD 任意 `/sql`，调用者就可能直接触达扩展导出；不要在同一业务实例上同时开放任意 RECORD 查询和该 root 代理。
 
-把 `mod.wasm`、`package.toml`、`exports.toml` 放进 `pkg/surrealism/`，然后：
+## 独立验证
+
+主实例禁止 RECORD `/sql`，所以“普通事务不自动提权”的负例在独立临时实例执行：
 
 ```powershell
-python -m pip install --proxy http://10.8.0.242:8838 -i https://pypi.org/simple zstandard
-python extensions/probe/pack_surli.py
+python scripts/verify_extension.py `
+  --url http://127.0.0.1:18014 `
+  --bucket "$PWD/extensions/probe/dist"
 ```
 
-输出里的 `digest: sha256:…` 就是第 5 步 `DIGEST` 要填的值。
+该实例需以 `memory`、`--allow-experimental surrealism`、`--allow-net 127.0.0.1:18014` 和相同 bucket allowlist 启动。验证覆盖 ABI 5、纯计算、root/RECORD 调用者事务差异、显式 root 代理的枚举与复合类型、SQL 注入拒绝和负向类型检查。GitHub Actions 使用独立 18004 等价探针端口运行同一脚本；主 E2E 则验证 Custom API 审批、同步回执和无兜底行为。
 
-### 4. 起一个允许扩展的实例
+## 运维与安全边界
 
-解析门禁是**运行时**能力，不是编译特性：`--allow-experimental surrealism` 是隐藏 flag
-（`--help` 不显示，`surrealdb/server/src/dbs/mod.rs:143`，等价 `SURREAL_CAPS_ALLOW_EXPERIMENTAL`）。
-file bucket 另需服务端环境变量放行目录，否则 `DEFINE BUCKET … BACKEND "file://…"` 报
-`File access denied`。
-
-```powershell
-$env:SURREAL_BUCKET_FOLDER_ALLOWLIST = "C:\Users\chenxu.tian\AppData\Local\Temp\surli-buckets"
-.\surreal.exe start --allow-experimental surrealism `
-  --bind 127.0.0.1:18012 --user root --pass root --log warn memory
-```
-
-`--allow-experimental` 只接受 `surrealism` 和 `kvexport` 两个值（枚举在
-`surrealdb/rpc/src/capabilities/mod.rs`），没有 `files`；而且它是多值参数，写成
-`--allow-experimental surrealism files` 会直接报 invalid target。
-
-### 5. 定义并调用
-
-```sql
-DEFINE BUCKET modules BACKEND "file://C:/Users/chenxu.tian/AppData/Local/Temp/surli-buckets";
-DEFINE EXTENSION ext::probe
-  FROM f"modules:/ngac_ext_probe.surli"
-  DIGEST "sha256:…"                     -- 第 3 步打印的值
-  UNSIGNED                              -- 没有签名，开发自用
-  CAPABILITIES { queries: true, write: true };
-
-RETURN ext::probe::add(2, 3);                    -- 5
-RETURN ext::probe::hello("ngac");                -- 'hello, ngac'
-RETURN ext::probe::sql("DEFINE TYPE probe_x AS string;");   -- root 下真的建出来了
-```
-
-`CAPABILITIES` 里的 `queries` / `write` 是给扩展的宿主句柄授权的，不是给调用者的。想让 `sql()`
-这类导出能写库，`write: true` 是必需的；但即便开了，RECORD 会话调用它做 DDL 仍旧是
-`IAM error` —— 宿主句柄的能力上限不等于调用者的权限。
-
-## 自动化校验
-
-`scripts/verify_extension.py` 把第 4、5 步和「权限不升」的断言串起来，但它需要一个带着
-`--allow-experimental surrealism` 与 `SURREAL_BUCKET_FOLDER_ALLOWLIST` 启动的实例，
-和 CI 里那个跑主用例的服务不是同一类，所以**没有**接进 `ci.yml`。手工跑：
-
-```powershell
-python scripts/verify_extension.py --url http://127.0.0.1:18012 --bucket C:\Users\chenxu.tian\AppData\Local\Temp\surli-buckets
-```
-
-## 为什么不把这个样本当成运行时能力用
-
-* 归档是**外置文件**。数据库要能读到它，就得给 bucket 开目录白名单；这等于把「能否建类型」
-  这个能力的一部分挪到了文件系统上，跨环境部署时是最容易被绕过的一环。
-* `exports.toml` 里的 `args` / `returns` 是编码后的 Kind 字节。改签名忘了重生成，报错发生在
-  调用解码阶段，离改动点很远。
-* 扩展能做的事，`DEFINE FUNCTION` + `AUTHENTICATE` 都能做，而且策略留在库里、可 diff、可回滚、
-  能被 `CHANGEFEED` 记录。扩展多出来的只有「用 Rust 写热路径」这一条，本项目暂时不需要。
-
-等哪天出现「判定逻辑复杂到 SurrealQL 写不动」的场景，再回来把这段链路当模板用 —— 至少它现在是
-跑通过的，不是猜的。
+- **独立事务**：root `/sql` 是新的 HTTP 请求和事务。DDL 已提交后，调用者后续断连或回执失败不能回滚它。若请求停在 `approved`，可对同一个 approve API 重试；仍只走扩展，且 `DEFINE TYPE OVERWRITE` 幂等。
+- **高权限代理**：`apply_type` 的能力来自 BINDINGS 中的另一组凭据和另一次 HTTP 请求，不是调用者事务自动提权。主框架禁止任意 RECORD `/sql`，业务端只能经 Custom API 间接调用。
+- **双重校验**：申请侧校验租户/集团 scope、平台超管审批和结构化 spec；WASM 再校验名称及完整文法。失败不会发出 root 请求。
+- **密钥与供应链**：ABI 5 的 `sensitive = true` 不等于对 owner 加密，root 查询 definition 仍可能看到字面量。生产应使用受控 secret、独立高权限凭据、签名归档、digest/依赖审查和受限 bucket。
+- **探针导出不是业务 API**：`sql()` 只用于证明调用者权限模型；业务只使用 `apply_type()`，不得把任意 SQL、root 参数或扩展直连接口暴露给前端。

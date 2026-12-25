@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """Assert the native-type (DEFINE TYPE) queue is consistent with the database.
 
-Run after scripts/e2e_test.py: materialization is done in-database by the
-AUTHENTICATE hook (fn::ddl::auto_apply), so an authenticated request is the only
-thing needed to drain the queue. No root script applies types any more.
+Run after scripts/e2e_test.py: approval synchronously invokes the mandatory
+ext::ngac_ddl WASM extension. AUTHENTICATE is never an applier and there is no
+root fallback script.
 
     python scripts/validate_types.py
 
 Checks:
   1. every `applied` request has a matching named type in INFO FOR DB,
-  2. no request is stuck in `approved` (the hook drains them),
+  2. no request is stuck in `approved` after a completed synchronous approval,
   3. `failed` requests carry an error message,
   4. tag_value / tag_kind named types exist and cover the tag scalars,
-  5. the in-database spec/DDL functions exist,
-  6. every applied request recorded the statement it executed, through the hook,
-  7. every non-tag_type request carries the structured spec it was rendered from.
+  5. only the extension-backed spec/DDL functions exist,
+  6. every applied request recorded its statement and `extension` provenance,
+  7. every non-tag_type request carries the structured spec it was rendered from,
+  8. AUTHENTICATE has no hidden DDL fallback and refresh auth remains enabled.
 
 Environment overrides: SURREAL_URL, SURREAL_USER, SURREAL_PASS, SURREAL_NS, SURREAL_DB.
 """
@@ -93,17 +94,20 @@ def main() -> int:
     check(len({row["name"] for row in applied}) == len(applied),
           "no type name was applied twice", [row["name"] for row in applied])
 
-    needed = ["ddl::check", "ddl::render", "ddl::apply_one", "ddl::apply", "ddl::mark_failed",
-              "ddl::auto_apply", "ddl::enum_body", "ddl::built_statement",
-              "ddl::spec_error", "ddl::render_spec", "ddl::spec_statement", "ddl::spec_hint",
-              "ddl::scalars"]
+    needed = ["ddl::check", "ddl::render", "ddl::apply_one", "ddl::enum_body",
+              "ddl::built_statement", "ddl::spec_error", "ddl::render_spec",
+              "ddl::spec_statement", "ddl::spec_hint", "ddl::scalars"]
+    retired = ["ddl::apply", "ddl::mark_failed", "ddl::auto_apply"]
     missing = [name for name in needed if name not in functions]
-    check(not missing, "the in-database spec renderer and DDL applier functions exist", missing)
+    check(not missing, "the in-database spec renderer and sole extension applier exist", missing)
+    leftover = [name for name in retired if name in functions]
+    check(not leftover, "legacy root/eval/AUTHENTICATE appliers are absent", leftover)
 
     accesses = sql("(INFO FOR DB).accesses;")[0] or {}
     access_def = str(accesses.get("app_user", ""))
-    check("AUTHENTICATE" in access_def and "ddl::auto_apply" in access_def,
-          "the record access runs the DDL hook from its AUTHENTICATE clause", access_def[:200])
+    check("AUTHENTICATE" in access_def and "ddl::auto_apply" not in access_def
+          and "eval::surql" not in access_def,
+          "AUTHENTICATE validates sessions but never executes DDL", access_def[:240])
     check("WITH REFRESH" in access_def,
           "the record access still issues refresh tokens", access_def[:200])
 
@@ -132,8 +136,8 @@ def main() -> int:
     check(not speculative,
           "the executed statement is exactly the rendered spec body", speculative)
     via = {row.get("applied_via") for row in applied}
-    check(via <= {"authenticate", "root"} and "authenticate" in via,
-          "applied rows record that the AUTHENTICATE hook materialized them", sorted(str(v) for v in via))
+    check(via == {"extension"},
+          "every applied row identifies the mandatory WASM extension", sorted(str(v) for v in via))
 
     tag_value = str(types.get("tag_value", ""))
     tag_kind = str(types.get("tag_kind", ""))

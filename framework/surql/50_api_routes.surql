@@ -448,9 +448,9 @@ DEFINE API OVERWRITE '/admin/users'
 -- Administration (native type / DEFINE TYPE request queue)
 -- Filing is open to platform, tenant and group administrators; only the platform
 -- administrator may approve. Requests carry a structured spec (never SurrealQL
--- text) and DDL runs in-database from the RECORD access AUTHENTICATE clause
--- (fn::ddl::auto_apply), because a RECORD session cannot execute DEFINE TYPE.
--- No root script or external process takes part.
+-- text). Approval synchronously calls the mandatory ext::ngac_ddl WASM root
+-- proxy and writes an applied/failed receipt. There is no AUTHENTICATE DDL
+-- hook, eval::surql path or root manual fallback.
 -- ---------------------------------------------------------------------------
 DEFINE API OVERWRITE '/admin/types/requests'
   FOR any

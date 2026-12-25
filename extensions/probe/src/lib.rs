@@ -11,28 +11,36 @@
 //! * called by a RECORD session → `host transaction.sql: datastore error:
 //!   IAM error: Not enough permissions to perform this action`.
 //!
-//! So an extension *can* execute DDL; it executes it in a context derived from
-//! the caller, and the caller's authority is the ceiling. That is why this
-//! project keeps runtime type creation in the `AUTHENTICATE` hook, which is
-//! the one place evaluated outside the caller's identity.
+//! So the transaction export is not a privilege boundary. Runtime DDL instead
+//! uses `apply_type`: an explicit, narrowly parsed root HTTP proxy. It is the
+//! project's only materialization path; AUTHENTICATE/eval::surql are not used.
 
 use surrealism::{ReadWrite, Transaction, surrealism};
+
+mod root_ddl;
+
+/// Parse the closed native-type grammar and execute exactly one DDL statement
+/// through root-authenticated HTTP. Returns `OK <statement>` or `ERR <reason>`.
+#[surrealism]
+async fn apply_type(tx: Transaction<ReadWrite>, name: String, body: String) -> String {
+    root_ddl::apply_type(tx, name, body).await
+}
 
 /// Add two integers.
 #[surrealism]
 fn add(a: i64, b: i64) -> i64 {
-	a + b
+    a + b
 }
 
 /// Return a fixed greeting for a name.
 #[surrealism]
 fn hello(name: String) -> String {
-	format!("hello, {name}")
+    format!("hello, {name}")
 }
 
 /// Run one statement through the caller's transaction and return its value.
 #[surrealism]
 async fn sql(tx: Transaction<ReadWrite>, statement: String) -> anyhow::Result<String> {
-	let value: surrealdb_types::Value = tx.sql(&statement).await?;
-	Ok(format!("{value:?}"))
+    let value: surrealdb_types::Value = tx.sql(&statement).await?;
+    Ok(format!("{value:?}"))
 }

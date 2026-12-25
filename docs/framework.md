@@ -482,24 +482,25 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 1. **视图权限里的函数仍按定义者上下文执行**。基础表保持 `PERMISSIONS NONE`，但权限表达式调用的 `fn::*` 属于已定义函数，能继续遍历 `node / assign / assoc / prohibit / govern`；客户端直接 `SELECT * FROM node` 得到空集。这是把 NGAC 判定放进行级权限的前提，`scripts/graphql_test.py` 会同时验证"能看到该看的"和"看不到不该看的"。
 2. **视图行 id 是 `<view_table>:<source_key>`**，因此不能拿 `$this.id` 直接当源记录；`fn::gql::node_from_view` 用 `record::id()` 取回 key 再重建 `node:<key>`，`$this.node` / `$this.entity` 这类投影字段则直接归一化为 record。
 
-**运行时前提**：4.0 把 `/graphql` 计入 record 用户的可执行查询能力。`--deny-arbitrary-query record,guest`（加固预设）下 record 用户访问 `/graphql` 返回 `403 The HTTP route 'graphql' is forbidden`；要开放只读查询需改成 `--deny-arbitrary-query guest`（只读查询预设）。两者都不影响 Custom API，且基础表的 `PERMISSIONS NONE` 始终拦住直接读表。CI 用独立的 `graphql` 作业在 18003 以只读查询预设验证，加固作业仍验证"客户端只能走 Custom API"的边界。
+**运行时前提**：4.0 把 `/graphql` 计入 record 用户的可执行查询能力。`--deny-arbitrary-query record,guest`（加固预设）下 record 用户访问 `/graphql` 返回 `403 The HTTP route 'graphql' is forbidden`；要开放只读查询需改成 `--deny-arbitrary-query guest`（只读查询预设）。基础表的 `PERMISSIONS NONE` 始终拦住直接读表。由于高权限 `ext::ngac_ddl` 不应与 RECORD 任意 `/sql` 共存，GraphQL 只读验证实例不安装该扩展，也不承担 DDL 管理；但导入包含 `ext::` 函数体的框架仍需 `--allow-experimental surrealism` 打开解析能力，无需 bucket、BINDINGS 或 `--allow-net`。CI 用独立的 `graphql` 作业在 18003 验证查询，加固作业仍验证"客户端只能走 Custom API"的边界。
 
 **成本**：行级谓词按行求值，每行都会重建一次上下文并走一次 NGAC 闭包；视图查询应配合 `where` / `limit` / 游标分页，不建议无过滤全量拉取。若后续 4.x 支持函数投影，可把这三条谓词直接暴露为函数字段，视图可保留为兼容层。
 
-### 8.6 原生类型（`DEFINE TYPE`）请求队列与库内落库
+### 8.6 原生类型（`DEFINE TYPE`）与唯一 WASM 提权通道
 
-`47_type_ddl.surql` 把"运行时创建原生类型"做成三段式，因为 **DDL 无法在普通 record 会话里执行**：
+`47_type_ddl.surql` 把运行时建类型做成申请、审批、同步执行三段式。普通 RECORD 会话不能在 Custom API、函数或 EVENT 中执行 DDL；宿主事务扩展也继承调用者身份。本项目因此使用**显式 root HTTP 代理**，而不是把扩展误当成自动提权函数。
 
 | 事实（4.0.0 实测） | 结果 |
 | --- | --- |
-| Custom API 的 `THEN` 里写 `DEFINE TYPE` | `IAM error: Not enough permissions to perform this action` |
-| root 定义的 `DEFINE FUNCTION` 体内写 `DEFINE TYPE`，record 用户调用 | 同上（函数按调用者权限执行，没有 definer 提权） |
-| `DEFINE EVENT` 里写 `DEFINE TYPE`，record 用户写入触发 | `Error while processing event ...: IAM error: Not enough permissions` |
-| root / ns / db 的 owner 或 editor 执行 | 成功，且函数体内的 DDL 在**调用时**生效，不是定义时 |
+| Custom API / `DEFINE FUNCTION` / `DEFINE EVENT` 中由 RECORD 发起 DDL | `IAM error`，函数和事件不会 definer/root 提权 |
+| root 调 `ext::probe::sql("DEFINE TYPE …")` | 成功，使用调用者事务 |
+| RECORD 调同一个 `ext::probe::sql(...)` | `IAM error`，普通扩展导出不会换身份 |
+| RECORD 间接受限调用 `apply_type(name, body)` | 成功；权限来自 ABI 5 BINDINGS 中的 root 凭据和另一次 `/sql` 请求 |
+| `apply_type` 收到第二条语句或非法类型文法 | 返回 `ERR`，root HTTP 请求尚未发出 |
 
-因此队列的职责只有三件：
+队列的三个阶段是：
 
-1. **登记**：`POST /admin/types/requests`（平台超管、租户管理员、集团管理员）。请求体是**结构化 spec**，不是 SurrealQL 文本：
+1. **登记**：`POST /admin/types/requests`（平台超管、租户管理员、集团管理员）。名称必须匹配 `^(t_|g_|tag_)[a-z0-9_]{1,60}$`；请求体是结构化 spec，不是 SurrealQL 文本。
 
    | spec 形态 | 请求片段 | 渲染出的类型表达式 |
    | --- | --- | --- |
@@ -510,73 +511,57 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
    | `union` | `{kind:"union", items:[{…},{…}]}` | `T \| U` |
    | `object` | `{kind:"object", fields:{code:{…}, stage:{…}}}` | `{ code: string, stage: 'low' \| 'high' }` |
 
-   `fn::ddl::spec_error()` 递归校验（嵌套 ≤ 8 层、标识符与枚举 case 必须匹配 `^[A-Za-z_][A-Za-z0-9_]{0,63}$`、object 字段 1–32 个且键名同规则、union 2–16 项、最多 64 个 case），`fn::ddl::render_spec()` 递归渲染（object 键按字典序，输出稳定可复现）。同名 `pending/approved` 返回 409。
-2. **审批**：`POST /admin/types/requests/:id/approve|reject`，只有 `platform_admin` 能调用；记录 `approved_by / approved_at / decision_note`。
-3. **落库**：**只有一条通道**——`app_user` access 的 `AUTHENTICATE` 里调用 `fn::ddl::auto_apply()`，`manual` 与 `tag_type` 两类请求都由它落地（前者用 spec 重新渲染，后者用 `fn::ddl::enum_body()` 校验机器生成的枚举体）。超管点下 approve 之后，**下一次认证**（signin、refresh 换 token，或任意带 token 的成功请求）就把它变成真类型，全程没有 root 会话、没有外部脚本。`fn::ddl::apply_one() / apply()` 保留为 root 应急开关，日常流程不再需要。
+   `fn::ddl::spec_error()` 递归校验嵌套、标识符、字段数量、union/case 数量和深度，`fn::ddl::render_spec()` 稳定渲染（object 键按字典序）。
+2. **审批**：`POST /admin/types/requests/:id/approve|reject` 只允许 `platform_admin`。批准先记录 `approved_by / approved_at / decision_note`，驳回只写 `rejected`，不会执行扩展。
+3. **同步落库**：批准立即调用 `fn::ddl::apply_one(ctx, id)` → `ext::ngac_ddl::apply_type(name, body)`。WASM 再次完整解析类型文法，然后以 root Basic Auth 回连同一实例 `/sql`，只执行一条 `DEFINE TYPE OVERWRITE`。成功返回 `applied`；失败返回 `502 ddl_extension_apply_failed` 并持久化 `failed / error`。`manual` 与事件自动登记的 `tag_type` 请求共用这一条通道。
 
-#### `AUTHENTICATE` 是库内的提权执行点（4.0.0 实测）
+#### 普通宿主事务不提权，显式 root 代理才提权
 
-| 试验 | 结果 |
-| --- | --- |
-| record 会话直接调 `fn::ddl::apply_one()` | `IAM error`，类型未创建，请求仍为 `approved` |
-| `DEFINE API` 的 `THEN` / `DEFINE FUNCTION` 体 / `DEFINE EVENT` 里写 DDL | 同上（都按调用者身份执行） |
-| record 会话经 Custom API 执行 `eval::surql('DEFINE TYPE …')` | 500 `Function 'eval::surql' is not allowed to be executed`——能力闸门在身份判定之前就拦住了 |
-| `SIGNIN` 子句里调函数执行 DDL | 登录整体失败：`The record access signin query failed`——**不能**放这里 |
-| `AUTHENTICATE` 子句里调函数执行 DDL | **成功**：加固预设（`--deny-arbitrary-query record,guest`）下 record 请求 `/sql` 得到 `403 The HTTP route 'sql' is forbidden`，同一次请求的 `AUTHENTICATE` 仍然把类型建了出来 |
-| refresh grant 是否重跑 `AUTHENTICATE` | **重跑**：root 先 `REMOVE TYPE`，再用 refresh token 换 access，类型被重建——`WITH REFRESH` 的续期同样触发落库 |
-| `DEFINE EXTENSION` 能否当提权点 | **门能开，权不会升**。① 解析门禁是**运行时能力**而非编译期特性：`--allow-experimental surrealism` 是**隐藏 flag**（`surreal start --help` 里看不到，`surrealdb/server/src/dbs/mod.rs:143`，等价环境变量 `SURREAL_CAPS_ALLOW_EXPERIMENTAL`），打开后启动日志出现 `allow_experimental=surrealism`，`DEFINE EXTENSION … DIGEST …` 立刻在 root 下成功（同一实例未开该 flag 时报 `Surrealism extensions are not enabled`）；stock 4.0.0 二进制里含 `wasmtime`/`cranelift` 符号，运行时确实编进去了。② 真要**调用**还要可加载的 `.surli` 归档落在 bucket 里。③ **`DEFINE EXTENSION` 本身是 owner 权限**，record 会话实测 `IAM error: Not enough permissions … resource "/ns:t/db:t/Module:\"\""`。④ 调用时 `Host::sql()` 走 `Context::new_child_with_capabilities(&self.ctx, …)`，即**调用者上下文的子上下文**（`enter_extension()` 只递增嵌套深度，`Capabilities` 只做交集收窄）。⑤ **扩展里确实能执行 DDL**——实测 `ext::probe::sql("DEFINE TYPE probe_x AS string;")` 之后 `INFO FOR DB` 的 `types` 里出现 `probe_x`，但同一个导出换成 record 会话就是 `Function call error: host transaction.sql: datastore error: IAM error: Not enough permissions to perform this action`。能力上限放开了宿主句柄，身份仍然是调用者的 |
+`Host::sql()` 使用调用者上下文的子上下文，`queries/write` 能力只放宽“能不能调用宿主”，不会改变“以谁的身份调用”。因此 `ext::probe::sql()` 是权限模型探针，**不是本项目的提权路径**。
 
-也就是说 `AUTHENTICATE` 不在调用者能力集内求值，它是"库内 root"。三个操作细节：
+唯一执行器 `apply_type()` 使用另一组机制：
 
-- **子句顺序**：`WITH REFRESH` 与 `DURATION` 必须写在 `AUTHENTICATE` 之前，否则 `Parse error: Unexpected token 'WITH', expected Eof`。
-- **执行频率**：每个带 token 的请求都会求值一次（计数器实测 3 次请求 = 3 次求值；空队列时整请求约 2–8 ms），signin 与 refresh grant 也会求值。所以 approve 之后不需要额外动作，下一次刷新列表/看板、或前端 `renewSession()` 续期就顺带落库了。
-- **可用性边界**：`eval::surql` 抛错会中止整条语句，在 `AUTHENTICATE` 里就表现为**每个请求都 401 `There was a problem with authentication`**——fail-closed，不会变成越权，但会锁死登录（4.0.0 实测两次）。因此进入 `eval::surql` 的语句**只可能来自两处**：`fn::ddl::render_spec()` 对已校验 spec 的确定性渲染，或 `fn::ddl::render()` 对 `fn::ddl::enum_body()` 匹配的机器生成枚举体。手工插入的行既无 spec 又不符合枚举形状时，只会被标成 `failed / auto_apply_missing_spec` 或 `failed / auto_apply_unsafe_body`，**永远不进 `eval::surql`**。真被手工插入的行锁住时，root 一条 `UPDATE type_ddl:<id> SET status = "rejected";` 即可恢复。
+1. 归档以 ABI 5 声明 `endpoint / ns / db / root_user / root_pass` BINDINGS。
+2. 服务端允许 `--allow-experimental surrealism`、bucket 目录和 `--allow-net 127.0.0.1:18000`；扩展 definition 再开放 `http::post` 与同一个 loopback target。
+3. WASM 递归下降解析 name/body，覆盖 renderer 的 scalar、enum、record、array、option、set、union、object 全部词汇。出现多余 token、第二条语句、非法空格、坏泛型或未知类型时返回 `ERR`，不发 HTTP。
+4. 校验通过后才经宿主 `http::post` 发起 root `/sql` 请求，并递归检查所有响应 `status` 都为 `OK`。返回值统一为 `OK <statement>` 或 `ERR <reason>`，使 SurQL 能同步写回成功/失败状态。
 
-落库链路全部是 SurQL 函数：
+`AUTHENTICATE` 现在只验证 `$auth` 用户存在且 `active=true`。登录、refresh 和普通请求都不会扫描 `type_ddl`，所以即使队列中有坏请求也不会锁死认证。
+
+**一致性边界必须显式接受**：root `/sql` 是独立 HTTP 事务，DDL 已提交后，调用者后续失败不能回滚它。若回执没有完成、请求停在 `approved`，可对同一个 approve API 重试；仍然只走 `apply_type`，并通过 `DEFINE TYPE OVERWRITE` 保证幂等。项目没有第二执行器，也不提供 root 手工 apply 或自动兜底。
+
+落库链路的 SurQL 与扩展函数分工如下：
 
 | 函数 | 作用 |
 | --- | --- |
-| `fn::ddl::scalars()` | 允许出现在 spec 里的标量名白名单 |
-| `fn::ddl::spec_error(spec, depth)` | 递归校验 spec（形态、深度、标识符、字段名、枚举 case），返回首个错误码或 `NONE` |
-| `fn::ddl::render_spec(spec, depth)` | 递归渲染出类型表达式（object 键按字典序，结果确定） |
-| `fn::ddl::spec_statement(name, spec)` | 名称 + spec → `{ error, body, statement }`，登记与落库共用的唯一入口 |
-| `fn::ddl::spec_hint(code)` | 错误码 → 面向调用方的说明文案 |
-| `fn::ddl::check(name, body)` | 名称/类型体终检（名称规则、内置名占用、长度 ≤4000、不含 `;` 与控制字符） |
-| `fn::ddl::render(name, body)` | 生成 `DEFINE TYPE OVERWRITE <name> AS <body>;` |
-| `fn::ddl::enum_body(body)` | 机器生成的顺序枚举类型体形状校验（`'a' \| 'b'`） |
-| `fn::ddl::built_statement(row)` | 队列行 → 将要执行的语句 + 拒绝原因（`auto_apply_unsafe_body` / `auto_apply_missing_spec`） |
-| `fn::ddl::auto_apply()` | 供 `AUTHENTICATE` 调用：每次最多落 2 条已批准请求，不可证明安全即标失败 |
-| `fn::ddl::pending(limit)` | 列出 `approved` 请求及将要执行的语句（运维预览） |
-| `fn::ddl::apply_one(id, dry_run)` | 校验 → `eval::surql(statement)` → 标记 `applied` 并写 `applied_definition` / `applied_via` |
-| `fn::ddl::apply(limit, dry_run)` | 批量排水（全有或全无：一条坏请求会中止整条语句） |
-| `fn::ddl::mark_failed(id, reason)` | 记录被 `eval::surql` 中止、函数自身来不及写回的失败 |
+| `fn::ddl::scalars()` | spec 标量白名单 |
+| `fn::ddl::spec_error(spec, depth)` | 递归校验形态、深度、标识符、字段名和枚举 case |
+| `fn::ddl::render_spec(spec, depth)` | 稳定渲染类型表达式 |
+| `fn::ddl::spec_statement(name, spec)` | 名称 + spec → `{ error, body, statement }` |
+| `fn::ddl::request / list / decide` | 申请、作用域列表、超管审批与同步执行 |
+| `fn::ddl::check(name, body)` | 名称、长度、控制字符与语句分隔符初检 |
+| `fn::ddl::render(name, body)` | 生成唯一的 `DEFINE TYPE OVERWRITE ...` 语句 |
+| `fn::ddl::enum_body(body)` | 自动枚举请求的机器文法校验 |
+| `fn::ddl::built_statement(row)` | spec 重新渲染或机器枚举校验，生成执行输入 |
+| `fn::ddl::pending(limit)` | 预览尚未完成的 `approved` 请求，不执行它们 |
+| `fn::ddl::apply_one(ctx, id)` | 再次验证平台超管，调用扩展并写 `applied/failed`、`applied_definition`、`applied_via=extension` |
+| `ext::ngac_ddl::apply_type(name, body)` | WASM 完整文法校验 + 显式 root `/sql` 代理；唯一实际 DDL 执行器 |
 
-`eval::surql()` 就是"数据库内部执行 DDL"的入口：它接受**运行时字符串**，因此语句由库内函数渲染、由库内执行。它有两个硬性前提：
+`fn::ddl::auto_apply`、`fn::ddl::apply(limit,dry_run)` 和 `fn::ddl::mark_failed` 已删除，服务端也不再开启 `--allow-eval-query`。`scripts/install_extension.py` 只负责部署时定义扩展、bucket、BINDINGS 和能力；它不是运行时手工 applier。扩展缺失或执行失败时审批失败，没有备用路径。
 
-- 服务端必须带 `--allow-eval-query '*'`。`eval::surql / eval::gql` **默认对所有人关闭**，不带这个开关时 root 调用也会得到 `Function 'eval::surql' is not allowed to be executed`；`SURREAL_CAPS_ALLOW_EVAL_QUERY` 取值为用户组名，`all/root/surql` 都会被判 `invalid eval query target name`，只有 `*` 可用。
-- 它按**调用者**身份执行。record 会话调 `fn::ddl::apply_one()` 仍然是 `IAM error: Not enough permissions to perform this action`；在加固预设下还会先被 `--deny-arbitrary-query record,guest` 挡在能力层之前。`AUTHENTICATE` 子句是唯一例外（它不属于调用者上下文）。`scripts/e2e_test.py` 的 "a RECORD session still cannot run the DDL applier directly" 与 "The AUTHENTICATE hook materializes an approved spec with no root step" 两节把这些都断言下来。
+`scripts/e2e_test.py` 验证审批同步落库、复合类型、注入拒绝、失败回执、自动枚举、重试边界和认证不处理队列；`scripts/verify_extension.py` 在独立 probe 实例验证普通事务的 RECORD/root 权限差异以及显式代理的完整类型文法。`scripts/validate_types.py` 则断言旧函数不存在，且所有成功行只有 `applied_via=extension`。
 
-落库**不需要任何外部脚本**：`scripts/apply_types.py` 已删除，CI 也不再调用它。批准的请求会在下一次认证时自动落地。若要手工验证/运维兜底，仍可用 root 会话直接调函数（`fn::ddl::apply_one` 逐条隔离，`fn::ddl::apply` 全有或全无）：
+`type_ddl_from_tag_type` 事件在注册 `kind = "enum"` 的命名类型时只登记一条候选，不直接建类型。平台超管审批后仍由同一个扩展同步落库，随后可通过 `enum::values(name)` 读取顺序枚举。
 
-```bash
-curl -sS -X POST "$SURREAL_URL/sql" -u root:root \
-  -H "Surreal-NS: ngac" -H "Surreal-DB: main" \
-  --data-binary "RETURN fn::ddl::pending(20);"
-```
+扩展运行构件的落地顺序是：
 
-一个已知限制：`eval::surql` 抛错会中止整条语句，`apply_one` 内的状态写回也随之回滚，所以批量的 `fn::ddl::apply` 是"全有或全无"；需要逐条隔离时用 `apply_one`。另外实测：认证过程里 `auto_apply()` 的写入与业务语句同处一个事务，**请求本身失败（4xx）时队列写入会一起回滚**，所以一个失败的请求不会顺带落库；下一次成功的认证才会。若在**已有数据**的 SCHEMAFULL 表上新增字段（例如 `spec`、`applied_via`），4.0 要求 `DEFINE FIELD ... MIGRATE EXISTING ROWS`，清理重建（`import_surql.py --reset`）不受影响。
+1. 服务端带 `--allow-experimental surrealism` 启动，并用 `SURREAL_BUCKET_FOLDER_ALLOWLIST=<目录>` 放行 file bucket；root 回连目标还要同时出现在服务端 `--allow-net`、package `allow_net` 和 extension `CAPABILITIES.net` 中。
+2. 用 `wasm32-wasip2` 构建 guest。`extensions/probe/build.ps1` 完成编译、组件层 `init` 导出剥离、validate 和 `.surli` 打包；最终归档随仓库追踪，CI 不依赖本机临时构建产物。
+3. `scripts/install_extension.py` 重算 `sha256(MANIFEST)`，以 `UNSIGNED` 开发模式定义 `ext::ngac_ddl`，并注入 ABI 5 BINDINGS。生产应改为签名归档、受控 secret 和独立高权限凭据。
+4. `CAPABILITIES` 只开放必要的 `queries/write/http::post/net`。这些能力本身不提权；显式代理的权限来自另一次 root HTTP 请求。
+5. 业务实例必须保持 `--deny-arbitrary-query record,guest`。如果 RECORD 可任意 `/sql`，高权限扩展导出可能被直接触达；GraphQL 只读验证实例不安装该扩展。
 
-`type_ddl_from_tag_type` 事件在注册 `kind = "enum"` 的命名类型时自动登记一条候选（body 为按声明顺序排列的字符串字面量联合），这是"trigger 委派"唯一能真正完成的部分：事件只能写数据，不能建类型。超管审批后由 `AUTHENTICATE` 钩子自动落库，随后该枚举类型可被 `enum::values('name')` 读出、也可作为字段类型获得声明顺序排序。
-
-> 关于 `DEFINE TYPE` 能否改用 script / extension：**能力（capability）和权限（authority）是两件事，扩展只能放宽前者。** 实测证据四条：`--allow-experimental surrealism`（隐藏 flag）打开后 root 可 `DEFINE EXTENSION`；同一语句在 record 会话下是 `IAM error … Module:""`；扩展函数体里的 `sql()` 以调用者上下文的子上下文执行；因此 root 调 `sql('DEFINE TYPE …')` 建得出类型、record 会话调同一导出得到 `IAM error`。所以"借扩展给普通用户提权"这条路是死的（`extensions/probe/` 是这条结论的可执行证据），运行时建类型仍由 `AUTHENTICATE` 承担——它是唯一在调用者身份之外求值的纯 SurQL 执行点，不需要额外二进制、不需要上传 WASM、不需要 bucket。
-
-若要真的把扩展跑起来（例如做哈希、解析、外部模型推理这类在 SurQL 里写不动、又不想搬出库的计算），落地顺序是固定的五步。`extensions/probe/` 是这样一条完整可复现的样本（`build.ps1` 一条命令出 `.surli`，`scripts/verify_extension.py` 五条断言跑通全链）：
-
-1. 服务端带 `--allow-experimental surrealism`（或 `SURREAL_CAPS_ALLOW_EXPERIMENTAL=surrealism`）启动；这一步只解决"能不能定义"。另需 `SURREAL_BUCKET_FOLDER_ALLOWLIST=<目录>` 放行 file bucket，否则 `DEFINE BUCKET … BACKEND "file://…"` 直接 `File access denied`。
-2. 编 guest 组件：`rustup target add wasm32-wasip2` 后 `cargo build --release --target wasm32-wasip2`，并**钉死 `RUSTC`**（PATH 里另有 rustc 时会 `can't find crate for 'core'`，换工具链后不清 `target/` 会 E0514）。官方路径是 `surreal ext build`（3.x 的 `surreal module` 已迁出），它会跑一次 `init` 并把内存快照写回、同时删掉 `init` 导出；没有 CLI 时必须手工删**组件层**那一条 `(export $"#funcNN init" …)`（删核心模块那条会让 alias 悬空，`wasm-tools validate` 报 `core instance N has no export named 'init'`），否则宿主报 `the component still exports 'init', so it was not pre-initialised`。SDK 侧还有两个坑：`surrealdb-types` 要开 `cbor`（发布的 `SurrealValue` derive 会生成 `from_cbor`，关掉该特性连 crate 自身都编不过），且 `surrealdb-types-derive` 必须与 `surrealdb-types` 同 minor（`^4.0.0` 会解析到 4.1.x，derive 与 4.0.0 运行时不兼容）。
-3. 把归档放进某个 bucket（`DEFINE BUCKET`），`DEFINE EXTENSION ext::x FROM f"bucket:/x.surli" DIGEST "…" SIGNER …` 或 `UNSIGNED`；`DIGEST` 就是 `sha256(MANIFEST)`（`MANIFEST` 每行 `sha256:<hex>  <path>`，按路径字节序）。给了 `DIGEST` 可以省掉定义期读归档。
-4. `CAPABILITIES { queries: true, write: true, net: […], functions: […], timeout: 2s }` 按需收紧——默认全关，写什么能力就开什么。注意这是**宿主句柄**的上限：开了 `write` 也只是允许扩展发起写，写不写得成仍看调用者。
-5. 只允许 owner 定义扩展；业务侧调用它时它仍以调用者身份跑。本工程的 route/row/field 三层策略因此继续用 `fn::route::allow()` / `fn::row::visible()` / `fn::field::project*()` 这类 SurQL 函数实现——可审计、可版本化、能进 `CHANGEFEED`，这正是权限判定该待的地方；扩展只在"计算复杂到 SurQL 写不动"时才值得引入。
+BINDINGS 的 `sensitive=true` 不等于对 owner 加密，root 仍可能从 definition 看到字面量。不得把 root 参数、任意 SQL 或扩展直连接口暴露给前端。路由/行/字段策略继续由 `fn::route::allow()` / `fn::row::visible()` / `fn::field::project*()` 在库内执裁，扩展只承担受限 DDL 执行，不变成第二套权限模型。
 
 授权仍走 NGAC：`fn::ddl::can_request` 复用 `fn::authz::is_tenant_admin` / `is_group_admin` 与 `ctx.platform_admin`；`fn::ddl::visible` 决定列表可见范围，审批权限不再引入第二套 RBAC 表。
 
@@ -677,7 +662,8 @@ IF $denied != NONE { RETURN fn::http::error(403, "field_forbidden", "...", {fiel
 5. **`type::table()` 返回 `table` 类型而非字符串**：不能用 `type::table($v) = "node"` 做等值判断；代码用 `<string>$v` 前缀（如 `node:` / `app_user:` / `resource:`）判断。
 6. **自动生成 record key 不含连字符**：`rand::uuid::v7()` 的连字符会触发 SurrealDB record ID 反引号转义，因此资源 object 节点和默认节点 key 使用去掉 `-` 的 UUID。
 7. **多方法路由块语法**：`DEFINE API OVERWRITE '/path' FOR any PERMISSIONS FULL FOR get ... MIDDLEWARE ... PERMISSIONS FULL THEN { ... } FOR post ...;`。
-8. **服务端启动**：`surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root --log warn --deny-arbitrary-query record,guest --allow-eval-query '*'`。`--deny-arbitrary-query` 用于降低误用任意查询的风险；`--allow-eval-query '*'` 只放开 `eval::surql / eval::gql` 这两个函数（默认连 root 都被拒），它是原生类型在库内落地的入口，调用时仍按调用者身份判权；`versioned=true` 是历史接口的硬性前提，`retention=90d` 是版本快照保留期。CI/Pages 使用相同的临时存储参数，但不保留 Action 结束后的数据。
+8. **服务端启动**：设置 `SURREAL_BUCKET_FOLDER_ALLOWLIST=<仓库>/extensions/probe/dist`，再执行 `surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root --log warn --deny-arbitrary-query record,guest --allow-experimental surrealism --allow-net 127.0.0.1:18000`。禁止 RECORD/GUEST 任意查询是 root 代理实例的必要边界；Surrealism、bucket 和 loopback 网络是必需运行配置；`versioned=true` 是历史接口前提，`retention=90d` 是版本快照保留期。CI/Pages 使用相同的临时存储参数，但不保留 Action 结束后的数据。
+9. **扩展先于框架导入**：安装 `zstandard==0.23.0` 后运行 `python scripts/install_extension.py`，再运行 `import_surql.py`。安装脚本重算 digest 并定义 `ext::ngac_ddl`；扩展不可用时 DDL 失败，不会启用 `AUTHENTICATE`、`eval::surql` 或 root 手工兜底。
 
 ## 10. 扩展指南
 

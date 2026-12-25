@@ -50,8 +50,10 @@ rustc-ice-*.txt
 # option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# Surrealism probe build staging and archives
+# Surrealism build staging. The final .surli is tracked because it is a required
+# runtime artifact in CI/deployment; intermediate files remain local.
 extensions/probe/mod.wat
 extensions/probe/mod_stripped.wasm
 extensions/probe/pkg/
-extensions/probe/dist/
+extensions/probe/dist/*
+!extensions/probe/dist/ngac_ext_probe.surli

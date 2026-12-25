@@ -41,6 +41,9 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      - name: Install archive inspection dependency
+        run: python -m pip install zstandard==0.23.0
+
       - name: Install SurrealDB ${{ env.SURREAL_VERSION }}
         run: |
           set -euo pipefail
@@ -54,13 +57,15 @@ jobs:
       - name: Start ephemeral versioned SurrealKV with 90-day retention
         run: |
           set -euo pipefail
+          export SURREAL_BUCKET_FOLDER_ALLOWLIST="$GITHUB_WORKSPACE/extensions/probe/dist"
           nohup surreal start "surrealkv://${RUNNER_TEMP}/sinapis-ngac-versioned?versioned=true&retention=90d" \
             --bind 127.0.0.1:18000 \
             --user "$SURREAL_USER" \
             --pass "$SURREAL_PASS" \
             --log warn \
             --deny-arbitrary-query record,guest \
-            --allow-eval-query '*' \
+            --allow-experimental surrealism \
+            --allow-net 127.0.0.1:18000 \
             > surreal.log 2>&1 &
           echo $! > surreal.pid
 
@@ -80,6 +85,30 @@ jobs:
           curl -fsS "$SURREAL_URL/version"
           echo
 
+      - name: Install the mandatory Surrealism DDL executor
+        run: python scripts/install_extension.py
+
+      - name: Verify ABI 5, caller isolation, explicit root proxy and injection rejection
+        run: |
+          set -euo pipefail
+          export SURREAL_BUCKET_FOLDER_ALLOWLIST="$GITHUB_WORKSPACE/extensions/probe/dist"
+          nohup surreal start memory \
+            --bind 127.0.0.1:18004 \
+            --user "$SURREAL_USER" \
+            --pass "$SURREAL_PASS" \
+            --log warn \
+            --allow-experimental surrealism \
+            --allow-net 127.0.0.1:18004 \
+            > surreal-extension-probe.log 2>&1 &
+          echo $! > surreal-extension-probe.pid
+          for i in $(seq 1 60); do
+            if curl -fsS "http://127.0.0.1:18004/version" >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          python scripts/verify_extension.py \
+            --url "http://127.0.0.1:18004" \
+            --bucket "$GITHUB_WORKSPACE/extensions/probe/dist"
+
       - name: Import framework and example seed data
         run: python scripts/import_surql.py
 
@@ -92,7 +121,7 @@ jobs:
       - name: Assert native change feeds capture before-images
         run: python scripts/validate_changes.py
 
-      - name: Assert approved native types were materialized by the AUTHENTICATE hook
+      - name: Assert native types were materialized only by the mandatory extension
         run: python scripts/validate_types.py
 
       - name: Install frontend dependencies
@@ -112,6 +141,13 @@ jobs:
       - name: Stop SurrealDB and show logs on failure
         if: always()
         run: |
+          if [ -f surreal-extension-probe.pid ]; then
+            kill "$(cat surreal-extension-probe.pid)" 2>/dev/null || true
+          fi
+          if [ -f surreal-extension-probe.log ]; then
+            echo "===== surreal-extension-probe.log (tail) ====="
+            tail -n 120 surreal-extension-probe.log || true
+          fi
           if [ -f surreal.pid ]; then
             kill "$(cat surreal.pid)" 2>/dev/null || true
           fi
@@ -160,6 +196,7 @@ jobs:
             --pass "$SURREAL_PASS" \
             --log warn \
             --deny-arbitrary-query guest \
+            --allow-experimental surrealism \
             > surreal-graphql.log 2>&1 &
           echo $! > surreal-graphql.pid
 

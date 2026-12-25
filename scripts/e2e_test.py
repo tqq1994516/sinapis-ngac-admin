@@ -1266,7 +1266,7 @@ def main() -> int:
     # --------------------------------------- DEFINE TYPE requests are typed specs
     section("Native type (DEFINE TYPE) requests carry structured specs")
 
-    ddl_name = f"e2e_enum_{run}"
+    ddl_name = f"t_e2e_enum_{run}"
     ddl_body = "{ code: string, stage: 'low' | 'high' }"
     ddl_spec = {
         "kind": "object",
@@ -1293,19 +1293,19 @@ def main() -> int:
           "a pending request for the same type name is refused", payload)
 
     status, payload = api("POST", "/admin/types/requests", {
-        "name": f"bad_{run}", "body": "'a' | 'b'; REMOVE TABLE node",
+        "name": f"t_bad_{run}", "body": "'a' | 'b'; REMOVE TABLE node",
     }, carol)
     check(status == 400 and error_code(payload) == "invalid_type_spec",
           "free-text SurrealQL is refused, so no statement can be smuggled in", payload)
 
     status, payload = api("POST", "/admin/types/requests", {
-        "name": f"badkind_{run}", "spec": {"kind": "nope"},
+        "name": f"t_badkind_{run}", "spec": {"kind": "nope"},
     }, carol)
     check(status == 400 and error_code(payload) == "spec_unknown_kind",
           "an unknown spec kind is refused at request time", payload)
 
     status, payload = api("POST", "/admin/types/requests", {
-        "name": f"badcase_{run}", "spec": {"kind": "enum", "cases": ["ok", "not ok"]},
+        "name": f"t_badcase_{run}", "spec": {"kind": "enum", "cases": ["ok", "not ok"]},
     }, carol)
     check(status == 400 and error_code(payload) == "spec_bad_enum_case",
           "an enum case that is not an identifier is refused", payload)
@@ -1314,13 +1314,13 @@ def main() -> int:
     for _ in range(9):
         deep = {"kind": "array", "item": deep}
     status, payload = api("POST", "/admin/types/requests", {
-        "name": f"deep_{run}", "spec": deep,
+        "name": f"t_deep_{run}", "spec": deep,
     }, carol)
     check(status == 400 and error_code(payload) == "spec_too_deep",
           "spec nesting is bounded, so rendering cost is bounded", payload)
 
     status, payload = api("POST", "/admin/types/requests", {
-        "name": f"e2e_member_{run}", "spec": {"kind": "enum", "cases": ["a", "b"]},
+        "name": f"t_e2e_member_{run}", "spec": {"kind": "enum", "cases": ["a", "b"]},
     }, alice)
     check(status == 403, "a plain tenant member cannot file a native type request", payload)
 
@@ -1340,49 +1340,41 @@ def main() -> int:
     status, payload = api("POST", f"/admin/types/requests/{request_id}/approve", {"note": "ok"}, carol)
     check(status == 403, "tenant admin cannot approve its own native type request", payload)
 
+    section("The mandatory WASM extension synchronously materializes an approved spec")
     status, payload = api("POST", f"/admin/types/requests/{request_id}/approve", {"note": "e2e"}, superadmin)
     approved = data_of(payload).get("request", {})
-    check(status == 200 and approved.get("status") == "approved"
-          and approved.get("approved_by") == "app_user:superadmin",
-          "platform admin approves the request and records the approver", payload)
-
-    # ------------------------------ runtime materialization without any root step
-    section("The AUTHENTICATE hook materializes an approved spec with no root step")
-
-    queued = raw_sql(f"RETURN (SELECT VALUE status FROM type_ddl WHERE id = type::record('type_ddl', '{request_id}'));",
-                     as_root=True)[0].get("result") or []
-    check(queued == ["approved"], "approval writes data only: no DDL has run yet", queued)
-
-    types_before = raw_sql("RETURN object::keys((INFO FOR DB).types);", as_root=True)[0].get("result") or []
-    check(ddl_name not in types_before,
-          "the approved request has not been applied yet", {"type": ddl_name, "types": types_before})
-
-    wrong = raw_sql(f"RETURN fn::ddl::apply_one('type_ddl:{request_id}', false);", token=carol)
-    check(all(row.get("status") != "OK" for row in wrong),
-          "a RECORD session still cannot run the DDL applier directly", wrong)
-
-    status, payload = api("GET", "/auth/me", token=alice)
-    check(status == 200, "an ordinary authenticated request still succeeds", payload)
-
-    applied = raw_sql(
-        f"RETURN (SELECT status, applied_via, applied_definition FROM type_ddl "
-        f"WHERE id = type::record('type_ddl', '{request_id}'));",
-        as_root=True)[0].get("result") or []
-    check(bool(applied) and applied[0].get("status") == "applied"
-          and applied[0].get("applied_via") == "authenticate"
-          and applied[0].get("applied_definition") == f"DEFINE TYPE OVERWRITE {ddl_name} AS {ddl_body};",
-          "the AUTHENTICATE hook applied the spec with no root session involved", applied)
+    check(status == 200 and approved.get("status") == "applied"
+          and approved.get("approved_by") == "app_user:superadmin"
+          and approved.get("applied_via") == "extension"
+          and approved.get("applied_definition") == f"DEFINE TYPE OVERWRITE {ddl_name} AS {ddl_body};",
+          "approval synchronously applies the spec through ext::ngac_ddl", payload)
 
     type_now = raw_sql(f"RETURN (INFO FOR DB).types.{ddl_name};", as_root=True)[0].get("result")
     check(isinstance(type_now, str) and "'low' | 'high'" in type_now and "code: string" in type_now,
-          "the native type exists with the rendered members", type_now)
+          "the native composite type exists with the rendered members", type_now)
+
+    forbidden = raw_sql(
+        f"RETURN fn::ddl::apply_one({{ platform_admin: false }}, 'type_ddl:{request_id}');",
+        as_root=True,
+    )[0].get("result") or {}
+    check(forbidden.get("status") == "forbidden",
+          "the sole applier independently requires platform-admin context", forbidden)
+
+    injection = raw_sql(
+        "RETURN ext::ngac_ddl::apply_type('t_e2e_injection', 'string; REMOVE TABLE node');",
+        as_root=True,
+    )[0].get("result") or ""
+    check(str(injection).startswith("ERR ") and "unsafe type body" in injection,
+          "WASM rejects a second statement before the root HTTP request", injection)
+    type_keys = raw_sql("RETURN object::keys((INFO FOR DB).types);", as_root=True)[0].get("result") or []
+    check("t_e2e_injection" not in type_keys, "injected type was not created", type_keys)
 
     status, payload = api("POST", f"/admin/types/requests/{request_id}/approve", {}, superadmin)
     check(status == 409 and error_code(payload) == "ddl_request_not_pending",
-          "an already decided request cannot be decided twice", payload)
+          "an applied request cannot be decided twice", payload)
 
     status, payload = api("POST", "/admin/types/requests", {
-        "name": f"e2e_reject_{run}", "spec": {"kind": "enum", "cases": ["a", "b"]},
+        "name": f"t_e2e_reject_{run}", "spec": {"kind": "enum", "cases": ["a", "b"]},
     }, superadmin)
     reject_id = str(data_of(payload).get("request", {}).get("id", "")).split(":", 1)[-1]
     status, payload = api("POST", f"/admin/types/requests/{reject_id}/reject", {"note": "no"}, superadmin)
@@ -1395,7 +1387,7 @@ def main() -> int:
         as_root=True)[0].get("result") or []
     check(bool(rejected) and rejected[0].get("status") == "rejected"
           and not rejected[0].get("applied_definition"),
-          "a rejected request never reaches the applier", rejected)
+          "a rejected request never reaches the extension", rejected)
 
     # ------------------------- data-driven route / row / field permissions
     section("Route, row and field policies are configured as data and enforced in-database")
@@ -1488,8 +1480,7 @@ def main() -> int:
     check(status == 200 and data_of(payload).get("count", 0) > 0,
           "strategy=ngac restores the per-row graph check", payload)
 
-    # ------------------- AUTHENTICATE hook materializes enum types without root
-    section("The AUTHENTICATE hook materializes machine-built enum types (no root step)")
+    section("Auto-filed enum requests and retries use the same mandatory extension")
 
     enum_ns, enum_name = f"e2ens{run}", "stage"
     auto_name = f"tag_{enum_ns}_{enum_name}_v1"
@@ -1510,46 +1501,48 @@ def main() -> int:
 
     auto_id = str(filed[0]["id"]).split(":", 1)[-1] if filed else ""
     status, payload = api("POST", f"/admin/types/requests/{auto_id}/approve", {"note": "auto"}, superadmin)
-    check(status == 200 and data_of(payload).get("request", {}).get("status") == "approved",
-          "the platform admin approves the auto-filed request", payload)
-
-    queued = raw_sql(f"RETURN (SELECT VALUE status FROM type_ddl WHERE name = '{auto_name}');",
-                     as_root=True)[0].get("result") or []
-    check(queued == ["approved"],
-          "approval alone changes no DDL: the row waits for the next authenticated request", queued)
-
-    status, payload = api("GET", "/auth/me", token=superadmin)
-    check(status == 200, "an ordinary authenticated request still succeeds", payload)
-
-    applied = raw_sql(f"RETURN (SELECT status, applied_definition FROM type_ddl WHERE name = '{auto_name}');",
-                      as_root=True)[0].get("result") or []
-    check(bool(applied) and applied[0].get("status") == "applied"
-          and applied[0].get("applied_definition")
+    auto_applied = data_of(payload).get("request", {})
+    check(status == 200 and auto_applied.get("status") == "applied"
+          and auto_applied.get("applied_via") == "extension"
+          and auto_applied.get("applied_definition")
           == f"DEFINE TYPE OVERWRITE {auto_name} AS 'draft' | 'live';",
-          "the AUTHENTICATE hook applied the request with no root session involved", applied)
-
+          "the same approval endpoint synchronously applies an auto-filed enum", payload)
     types_now = raw_sql("RETURN object::keys((INFO FOR DB).types);", as_root=True)[0].get("result") or []
-    check(auto_name in types_now,
-          "the native ordered-enum type now exists", {"type": auto_name, "types": types_now})
+    check(auto_name in types_now, "the native ordered-enum type now exists", auto_name)
 
-    raw_sql("CREATE type_ddl:e2e_unsafe SET name = 'e2e_unsafe_type', body = 'CONCAT(', "
+    # Authentication must never be a second, hidden DDL executor.
+    raw_sql("CREATE type_ddl:e2e_unsafe SET name = 't_e2e_unsafe_type', body = 'CONCAT(', "
             "status = 'approved', source = 'tag_type';", as_root=True)
     status, payload = api("GET", "/auth/me", token=superadmin)
-    check(status == 200, "authentication survives a body the hook refuses to execute", payload)
-    unsafe = raw_sql("RETURN (SELECT status, error FROM type_ddl WHERE name = 'e2e_unsafe_type');",
+    untouched = raw_sql("RETURN (SELECT status, error FROM type_ddl WHERE name = 't_e2e_unsafe_type');",
+                        as_root=True)[0].get("result") or []
+    check(status == 200 and bool(untouched) and untouched[0].get("status") == "approved",
+          "authentication leaves an approved row untouched: no fallback applier exists", untouched)
+
+    status, payload = api("POST", "/admin/types/requests/e2e_unsafe/approve", {}, superadmin)
+    check(status == 502 and error_code(payload) == "ddl_extension_apply_failed",
+          "the sole applier reports a WASM grammar rejection", payload)
+    unsafe = raw_sql("RETURN (SELECT status, error FROM type_ddl WHERE name = 't_e2e_unsafe_type');",
                      as_root=True)[0].get("result") or []
     check(bool(unsafe) and unsafe[0].get("status") == "failed"
-          and "auto_apply" in str(unsafe[0].get("error")),
-          "a body that is not a machine-built ordered enum is failed, never passed to eval::surql()", unsafe)
+          and unsafe[0].get("error") == "extension_unsafe_body",
+          "a rejected body leaves a persistent failed receipt and no injected DDL", unsafe)
 
-    raw_sql("CREATE type_ddl:e2e_manual_auto SET name = 'e2e_manual_auto_type', body = \"'x' | 'y'\", "
+    raw_sql("CREATE type_ddl:e2e_manual_auto SET name = 't_e2e_manual_auto_type', body = \"'x' | 'y'\", "
             "status = 'approved', source = 'manual';", as_root=True)
     api("GET", "/auth/me", token=superadmin)
-    manual_left = raw_sql("RETURN (SELECT status, error FROM type_ddl WHERE name = 'e2e_manual_auto_type');",
+    manual_left = raw_sql("RETURN (SELECT status, error FROM type_ddl WHERE name = 't_e2e_manual_auto_type');",
                           as_root=True)[0].get("result") or []
-    check(bool(manual_left) and manual_left[0].get("status") == "failed"
-          and manual_left[0].get("error") == "auto_apply_missing_spec",
-          "a hand-inserted row without a spec fails closed instead of being executed", manual_left)
+    check(bool(manual_left) and manual_left[0].get("status") == "approved",
+          "a specless approved row is not consumed by a login or another request", manual_left)
+    status, payload = api("POST", "/admin/types/requests/e2e_manual_auto/approve", {}, superadmin)
+    check(status == 502 and error_code(payload) == "ddl_extension_apply_failed",
+          "the sole applier fails closed for a missing structured spec", payload)
+    manual_failed = raw_sql("RETURN (SELECT status, error FROM type_ddl WHERE name = 't_e2e_manual_auto_type');",
+                            as_root=True)[0].get("result") or []
+    check(bool(manual_failed) and manual_failed[0].get("status") == "failed"
+          and manual_failed[0].get("error") == "extension_missing_spec",
+          "missing spec is recorded without invoking the extension", manual_failed)
 
     # ------------------------------------------------------------------ summary
     print(f"\n==== RESULT: {PASSED} passed, {FAILED} failed ====")
