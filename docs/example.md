@@ -509,12 +509,18 @@ curl -sS -X POST "$BASE/admin/types/requests" \
   -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
   -d '{"name":"acme_env","body":"'"'"'dev'"'"' | '"'"'stage'"'"' | '"'"'prod'"'"'","reason":"acme 环境枚举"}'
 
-# 平台超管审批（只有它能决策）；随后由 root applier 落库
+# 平台超管审批（只有它能决策）
 curl -sS -X POST "$BASE/admin/types/requests/<request_id>/approve" \
   -H "Authorization: Bearer $SUPER" -H 'Content-Type: application/json' -d '{"note":"ok"}'
 
-# 落库在数据库内部完成：fn::ddl::render() 拼语句、eval::surql() 执行；
-# 只需 root 触发一次（脚本只是逐行驱动），record 会话执行会得到 IAM error
+# 落库在数据库内部完成：fn::ddl::render() 拼语句、eval::surql() 执行。
+# 如果是 tag_type 自动登记的请求，下一次带 token 的请求就会顺带落库
+# （app_user access 的 AUTHENTICATE 子句会执行 fn::ddl::auto_apply()），无需 root：
+curl -sS "$BASE/auth/me" -H "Authorization: Bearer $SUPER"
+curl -sS -X POST "$ORIGIN/sql" -u root:root -H "Surreal-NS: ngac" -H "Surreal-DB: main" \
+  -H 'Content-Type: text/plain' --data-binary 'RETURN (SELECT name, status, applied_definition FROM type_ddl);'
+
+# manual 请求的类型体是自由书写的，仍由 root 触发一次（脚本只是逐行驱动）
 python scripts/apply_types.py
 
 # 等价的纯 curl 触发（不需要任何外部脚本）
@@ -528,7 +534,7 @@ curl -sS -X POST "$ORIGIN/sql" -u root:root -H "Surreal-NS: ngac" -H "Surreal-DB
   -H 'Content-Type: text/plain' --data-binary 'RETURN enum::values("acme_env");'
 ```
 
-`tag_type` 注册 `kind = "enum"` 时会由 `type_ddl_from_tag_type` 事件自动登记一条候选请求（例如 seed 的 `core:region@1` 会生成 `tag_core_region_v1 AS 'nanjing' | 'shanghai' | 'beijing'`），审批后同样由 applier 落库。
+`tag_type` 注册 `kind = "enum"` 时会由 `type_ddl_from_tag_type` 事件自动登记一条候选请求（例如 seed 的 `core:region@1` 会生成 `tag_core_region_v1 AS 'nanjing' | 'shanghai' | 'beijing'`），审批后由 `AUTHENTICATE` 钩子自动落库；手工登记的 `manual` 请求仍走 root applier。这个钩子每个带 token 的请求都会求值一次（空队列时整请求约 2–8 ms），且只接受机器生成的顺序枚举类型体，形状不符的请求直接标 `failed / auto_apply_unsafe_body`，不会进入 `eval::surql`。
 
 ### 5.12 全文检索与原生变更流
 

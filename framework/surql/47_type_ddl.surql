@@ -11,17 +11,37 @@
 -- So runtime type materialization is split in three steps:
 --   1) tenant or group administrators file a request (this file, data only),
 --   2) the platform superadmin approves or rejects it (this file),
---   3) a root session calls fn::ddl::apply() / fn::ddl::apply_one(), which
---      renders "DEFINE TYPE OVERWRITE <name> AS <body>" from the approved row and
---      executes it with eval::surql(). No templating happens outside the database:
---      the server only needs "--allow-eval-query '*'" so that eval::surql is
---      permitted at all (it is denied to everyone by default, root included).
+--   3) the materialization runs:
+--      a) automatically, from the RECORD access AUTHENTICATE clause. AUTHENTICATE
+--         is evaluated with system privileges on every authenticated request, so
+--         fn::ddl::auto_apply() below can run eval::surql() without any root
+--         session (verified on 4.0.0, including under
+--         "--deny-arbitrary-query record,guest"). It only ever applies
+--         source = "tag_type" rows, whose body is machine-built as 'a' | 'b' from
+--         enum cases that are already constrained to ^[A-Za-z_][A-Za-z0-9_]{0,63}$
+--         (25_tag_core.surql), so the generated statement cannot be malformed;
+--      b) manually, for source = "manual" rows: a root session calls
+--         fn::ddl::apply() / fn::ddl::apply_one(), which renders
+--         "DEFINE TYPE OVERWRITE <name> AS <body>" from the approved row and
+--         executes it with eval::surql(). No templating happens outside the
+--         database: the server only needs "--allow-eval-query '*'" so that
+--         eval::surql is permitted at all (it is denied to everyone by default,
+--         root included).
 --
--- eval::surql() runs the string with the *caller's* privileges, so step 3 stays
--- root-only: a RECORD session calling the same function gets
+-- eval::surql() runs the string with the *caller's* privileges, so the manual
+-- path stays root-only: a RECORD session calling fn::ddl::apply() directly gets
 -- "IAM error: Not enough permissions to perform this action" (verified on 4.0.0),
 -- and under the hardened preset it is already stopped one layer earlier because
--- "--deny-arbitrary-query record,guest" also gates eval::surql.
+-- "--deny-arbitrary-query record,guest" also gates eval::surql. AUTHENTICATE is
+-- the exception because it is not evaluated in the caller's context.
+--
+-- Availability note: a body that reaches eval::surql() and fails to parse aborts
+-- the statement, and inside AUTHENTICATE that surfaces as
+-- "There was a problem with authentication" (401) on *every* authenticated
+-- request -- a fail-closed lockout, never a privilege bypass. auto_apply() only
+-- admits machine-built bodies plus a strict shape regex to keep that impossible;
+-- if a hand-inserted row ever locks the deployment out, a root session can
+-- always recover with UPDATE type_ddl:<id> SET status = "rejected".
 --
 -- The EVENT below auto-files a request for every newly registered enum tag type,
 -- which is the only part of "trigger delegation" that can actually run.
@@ -151,7 +171,7 @@ DEFINE FUNCTION OVERWRITE fn::ddl::decide($ctx: object, $id: string, $decision: 
   IF $decision NOT IN ["approve", "reject"] {
     RETURN fn::http::error(400, "invalid_decision", "decision must be approve or reject", {});
   };
-  LET $row = array::first(SELECT * FROM type_ddl WHERE id = type::record("type_ddl", $id) LIMIT 1);
+  LET $row = array::first(SELECT * FROM type_ddl WHERE id = fn::ddl::normalize_id($id) LIMIT 1);
   IF $row = NONE {
     RETURN fn::http::error(404, "ddl_request_not_found", "Native type request was not found", { id: $id });
   };
@@ -271,6 +291,48 @@ DEFINE FUNCTION OVERWRITE fn::ddl::apply($limit: any, $dry_run: bool) -> object 
   LET $applied = array::filter($results, |$r| $r.status IN ["applied", "dry-run"]);
   LET $failed = array::filter($results, |$r| $r.status = "failed");
   RETURN { applied: array::len($applied), failed: array::len($failed), results: $results };
+};
+
+-- ---------------------------------------------------------------------------
+-- Automatic materialization: the AUTHENTICATE hook applies machine-built rows
+-- ---------------------------------------------------------------------------
+-- Ordered-enum bodies only: 'a' | 'b' | 'c'. This is exactly what the EVENT
+-- generates from enum cases, and it is a shape that can never fail to parse, so
+-- the hook that runs it on every request cannot lock the deployment out.
+DEFINE FUNCTION OVERWRITE fn::ddl::enum_body($body: string) -> bool {
+  RETURN string::matches($body, /^'[A-Za-z_][A-Za-z0-9_]{0,63}'( \| '[A-Za-z_][A-Za-z0-9_]{0,63}')*$/);
+};
+
+-- Called from the app_user access AUTHENTICATE clause, i.e. with system
+-- privileges, on every authenticated request. Applies at most two rows per
+-- request (bounded cost), skips anything it cannot prove safe by marking it
+-- failed instead of handing it to eval::surql(), and never touches manual rows.
+DEFINE FUNCTION OVERWRITE fn::ddl::auto_apply() -> int {
+  LET $rows = SELECT * FROM type_ddl
+    WHERE status = "approved" AND source = "tag_type"
+    ORDER BY created_at ASC LIMIT 2;
+  IF array::len($rows) = 0 {
+    RETURN 0;
+  };
+  LET $done = array::map($rows, |$r| {
+    IF fn::ddl::check($r.name, $r.body) != NONE OR !fn::ddl::enum_body($r.body) {
+      UPDATE $r.id SET
+        status = "failed",
+        error = "auto_apply_unsafe_body",
+        updated_at = time::now();
+      RETURN 0;
+    };
+    LET $statement = fn::ddl::render($r.name, $r.body);
+    LET $applied = eval::surql($statement);
+    UPDATE $r.id SET
+      status = "applied",
+      error = "",
+      applied_at = time::now(),
+      updated_at = time::now(),
+      applied_definition = $statement;
+    RETURN 1;
+  });
+  RETURN array::len(array::filter($done, |$v| $v = 1));
 };
 
 -- ---------------------------------------------------------------------------

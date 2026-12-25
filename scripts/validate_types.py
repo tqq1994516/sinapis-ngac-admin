@@ -76,7 +76,7 @@ def main() -> int:
     print(f"== native type queue consistency ({BASE} {NS}/{DB}) ==")
     types = sql("(INFO FOR DB).types;")[0] or {}
     functions = sql("object::keys((INFO FOR DB).functions);")[0] or []
-    rows = sql("SELECT name, status, error, applied_definition FROM type_ddl;")[0] or []
+    rows = sql("SELECT name, status, error, applied_definition, source, body FROM type_ddl;")[0] or []
 
     applied = [row for row in rows if row.get("status") == "applied"]
     approved = [row for row in rows if row.get("status") == "approved"]
@@ -90,9 +90,25 @@ def main() -> int:
     check(len({row["name"] for row in applied}) == len(applied),
           "no type name was applied twice", [row["name"] for row in applied])
 
-    needed = ["ddl::check", "ddl::render", "ddl::apply_one", "ddl::apply", "ddl::mark_failed"]
+    needed = ["ddl::check", "ddl::render", "ddl::apply_one", "ddl::apply", "ddl::mark_failed",
+              "ddl::auto_apply", "ddl::enum_body"]
     missing = [name for name in needed if name not in functions]
     check(not missing, "the in-database DDL applier functions exist", missing)
+
+    accesses = sql("(INFO FOR DB).accesses;")[0] or {}
+    access_def = str(accesses.get("app_user", ""))
+    check("AUTHENTICATE" in access_def and "ddl::auto_apply" in access_def,
+          "the record access runs the DDL hook from its AUTHENTICATE clause", access_def[:200])
+    check("WITH REFRESH" in access_def,
+          "the record access still issues refresh tokens", access_def[:200])
+
+    import re as _re
+    enum_shape = _re.compile(r"^'[A-Za-z_][A-Za-z0-9_]{0,63}'( \| '[A-Za-z_][A-Za-z0-9_]{0,63}')*$")
+    bad_shape = [row["name"] for row in applied
+                 if row.get("source") == "tag_type"
+                 and not enum_shape.match(str(row.get("body") or ""))]
+    check(not bad_shape,
+          "every auto-applied tag_type request carries a machine-built ordered-enum body", bad_shape)
     drift = [
         row["name"] for row in applied
         if not str(row.get("applied_definition") or "").startswith(

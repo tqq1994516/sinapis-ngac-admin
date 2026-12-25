@@ -1219,6 +1219,68 @@ def main() -> int:
                   for row in preview_rows),
           "root gets the exact statement the applier would run (dry-run)", preview)
 
+    # ------------------- AUTHENTICATE hook materializes enum types without root
+    section("The AUTHENTICATE hook materializes machine-built enum types (no root step)")
+
+    enum_ns, enum_name = f"e2ens{run}", "stage"
+    auto_name = f"tag_{enum_ns}_{enum_name}_v1"
+    raw_sql(
+        f"CREATE ONLY tag_type:{enum_ns}_{enum_name}_1 SET "
+        f"namespace = '{enum_ns}', name = '{enum_name}', version = 1, "
+        f"ref = '{enum_ns}:{enum_name}@1', kind = 'enum', "
+        "definition = { cases: ['draft', 'live'] };",
+        as_root=True,
+    )
+
+    status, payload = api("GET", "/admin/types/requests?status=pending", token=superadmin)
+    filed = [r for r in data_of(payload).get("requests", []) if r.get("name") == auto_name]
+    check(status == 200 and bool(filed)
+          and filed[0].get("source") == "tag_type"
+          and filed[0].get("body") == "'draft' | 'live'",
+          "an enum tag type auto-files its ordered-enum candidate", payload)
+
+    auto_id = str(filed[0]["id"]).split(":", 1)[-1] if filed else ""
+    status, payload = api("POST", f"/admin/types/requests/{auto_id}/approve", {"note": "auto"}, superadmin)
+    check(status == 200 and data_of(payload).get("request", {}).get("status") == "approved",
+          "the platform admin approves the auto-filed request", payload)
+
+    queued = raw_sql(f"RETURN (SELECT VALUE status FROM type_ddl WHERE name = '{auto_name}');",
+                     as_root=True)[0].get("result") or []
+    check(queued == ["approved"],
+          "approval alone changes no DDL: the row waits for the next authenticated request", queued)
+
+    status, payload = api("GET", "/auth/me", token=superadmin)
+    check(status == 200, "an ordinary authenticated request still succeeds", payload)
+
+    applied = raw_sql(f"RETURN (SELECT status, applied_definition FROM type_ddl WHERE name = '{auto_name}');",
+                      as_root=True)[0].get("result") or []
+    check(bool(applied) and applied[0].get("status") == "applied"
+          and applied[0].get("applied_definition")
+          == f"DEFINE TYPE OVERWRITE {auto_name} AS 'draft' | 'live';",
+          "the AUTHENTICATE hook applied the request with no root session involved", applied)
+
+    types_now = raw_sql("RETURN object::keys((INFO FOR DB).types);", as_root=True)[0].get("result") or []
+    check(auto_name in types_now,
+          "the native ordered-enum type now exists", {"type": auto_name, "types": types_now})
+
+    raw_sql("CREATE type_ddl:e2e_unsafe SET name = 'e2e_unsafe_type', body = 'CONCAT(', "
+            "status = 'approved', source = 'tag_type';", as_root=True)
+    status, payload = api("GET", "/auth/me", token=superadmin)
+    check(status == 200, "authentication survives a body the hook refuses to execute", payload)
+    unsafe = raw_sql("RETURN (SELECT status, error FROM type_ddl WHERE name = 'e2e_unsafe_type');",
+                     as_root=True)[0].get("result") or []
+    check(bool(unsafe) and unsafe[0].get("status") == "failed"
+          and "auto_apply" in str(unsafe[0].get("error")),
+          "a body that is not a machine-built ordered enum is failed, never passed to eval::surql()", unsafe)
+
+    raw_sql("CREATE type_ddl:e2e_manual_auto SET name = 'e2e_manual_auto_type', body = \"'x' | 'y'\", "
+            "status = 'approved', source = 'manual';", as_root=True)
+    api("GET", "/auth/me", token=superadmin)
+    manual_left = raw_sql("RETURN (SELECT VALUE status FROM type_ddl WHERE name = 'e2e_manual_auto_type');",
+                          as_root=True)[0].get("result") or []
+    check(manual_left == ["approved"],
+          "manual requests stay queued for the root applier, the hook never picks them up", manual_left)
+
     # ------------------------------------------------------------------ summary
     print(f"\n==== RESULT: {PASSED} passed, {FAILED} failed ====")
     return 0 if FAILED == 0 else 1

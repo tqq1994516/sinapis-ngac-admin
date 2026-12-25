@@ -4,7 +4,8 @@
 SurrealDB executes DDL at the session's auth level, so a RECORD access user cannot
 run DEFINE TYPE (Custom API body, DEFINE FUNCTION body and EVENT body all fail with
 "IAM error: Not enough permissions to perform this action" on 4.0.0). Root still has
-to be the caller -- but nothing about the DDL lives in this file any more:
+to be the caller for free-form requests -- but nothing about the DDL lives in this
+file any more:
 
     fn::ddl::check()      validates name/body
     fn::ddl::render()     builds "DEFINE TYPE OVERWRITE <name> AS <body>;"
@@ -12,11 +13,17 @@ to be the caller -- but nothing about the DDL lives in this file any more:
     fn::ddl::apply()      same, for every approved request in one call
     fn::ddl::mark_failed() records a failure that aborted the eval statement
 
+This CLI only serves the `manual` channel. Requests auto-filed from an enum tag type
+(source = "tag_type") are materialized by fn::ddl::auto_apply(), which runs inside
+the app_user access AUTHENTICATE clause -- an elevated database-side hook, so no
+root session is involved and no CLI step is needed for them.
+
 So this CLI is a generic driver: it lists approved ids and calls one function per
 row (default, isolated failures) or a single draining call (--batch, all-or-nothing).
 
 Requires the server to run with --allow-eval-query '*' (eval::surql is denied to
-everyone, root included, unless that capability is granted).
+everyone, root included, unless that capability is granted; the AUTHENTICATE hook
+depends on the same capability).
 
 Usage:
     python scripts/apply_types.py [--dry-run] [--limit 20] [--batch]
