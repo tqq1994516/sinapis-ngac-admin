@@ -4,7 +4,7 @@ abi = 5
 [package]
 organisation = "sinapis"
 name = "ngac_ext_probe"
-version = "1.0.0"
+version = "1.1.0"
 
 [capabilities]
 allow_functions = ["http::post"]
@@ -14,5 +14,5 @@ allow_net = ["127.0.0.1:18000"]
 endpoint = "string"
 ns = "string"
 db = "string"
-root_user = { type = "string", sensitive = true }
-root_pass = { type = "string", sensitive = true }
+ddl_user = { type = "string", sensitive = true }
+ddl_pass = { type = "string", sensitive = true }

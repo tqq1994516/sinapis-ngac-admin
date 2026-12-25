@@ -6,11 +6,11 @@
 --   3) approval synchronously calls fn::ddl::apply_one(), which calls
 --      ext::ngac_ddl::apply_type(name, body);
 --   4) the WASM guest independently parses the closed type grammar, then uses
---      its bound root account and host http::post to execute one DEFINE TYPE;
+--      its bound database EDITOR account and host http::post to execute one DEFINE TYPE;
 --   5) OK / ERR is written back as applied / failed with applied_via=extension.
 --
 -- Extension installation is a required deployment step.
--- The root HTTP request has its own transaction; the SurQL receipt cannot roll
+-- The database EDITOR HTTP request has its own transaction; the SurQL receipt cannot roll
 -- back an already committed DDL. OVERWRITE makes an explicit retry idempotent.
 --
 -- Requests never carry free-text SQL. Both SurQL and WASM enforce the same

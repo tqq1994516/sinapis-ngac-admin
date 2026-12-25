@@ -149,7 +149,6 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_create($req: object) -> object {
   LET $res = CREATE ONLY resource SET
     title = string::trim($title),
     content = $content,
-    search_text = string::trim($title) + ' ' + $content,
     kind = $rkind,
     tenant = $tenant_id,
     group = $group_id,
@@ -195,7 +194,7 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_list($req: object) -> object {
     RETURN fn::http::error(403, "forbidden", "No tenant or group scope is available", {});
   };
 
-  LET $visible = array::filter($candidates, |$r| fn::row::visible($ctx, "resource", $r));
+  LET $visible = fn::row::filter($ctx, "resource", $candidates);
   LET $filtered = IF $kind = "" { $visible } ELSE { array::filter($visible, |$r| $r.kind = $kind) };
   RETURN fn::http::ok(200, {
     count: array::len($filtered),
@@ -286,8 +285,8 @@ DEFINE FUNCTION OVERWRITE fn::api::search($req: object) -> object {
   -- afterwards in SurrealQL would score every document in the database.
   LET $hits = fn::search::hits($raw_q, $tenant, $ctx.group_id, $ctx.platform_admin, $limit);
 
-  LET $visible = array::filter($hits, |$r| fn::row::visible($ctx, "resource", $r));
-  LET $results = array::map($visible, |$r| fn::field::project($ctx, "resource", {
+  LET $visible = fn::row::filter($ctx, "resource", $hits);
+  LET $rows = array::map($visible, |$r| {
     id: $r.id,
     title: $r.title,
     kind: $r.kind,
@@ -296,7 +295,8 @@ DEFINE FUNCTION OVERWRITE fn::api::search($req: object) -> object {
     node: $r.node,
     score: $r.score,
     content: $r.content
-  }));
+  });
+  LET $results = fn::field::project_all($ctx, "resource", $rows);
   RETURN fn::http::ok(200, { query: $raw_q, count: array::len($results), results: $results });
 };
 
@@ -354,7 +354,6 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_update($req: object) -> object {
   LET $updated = UPDATE $res_id SET
     title = $title,
     content = $content,
-    search_text = $title + ' ' + $content,
     kind = $rkind,
     updated_at = time::now();
   -- resource_sync_node updates the object-node projection automatically.

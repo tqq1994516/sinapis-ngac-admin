@@ -2,7 +2,7 @@
 name = "ngac_ext_probe"
 version = "0.1.0"
 edition = "2024"
-description = "Proof-of-chain Surrealism guest: pure exports plus one transaction export that runs arbitrary SurrealQL"
+description = "Closed-grammar Surrealism guest for database-scoped native type DDL"
 publish = false
 
 # Standalone on purpose: this crate is not a member of the main workspace.

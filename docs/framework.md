@@ -5,7 +5,7 @@
 ## 1. 目标与边界
 
 - 所有业务接口都通过 `DEFINE API` 暴露，配合自定义 middleware（`fn::mw::auth`）和 service function（`fn::api::*`）实现。
-- 认证只使用原生 **RECORD access + WITH REFRESH**（JS SDK 前端）。Custom API 接受原生 Bearer JWT，并通过 `$auth` 建立 NGAC 上下文，不提供自定义登录、刷新或登出业务接口。
+- 注册、登录和 refresh 使用原生 **RECORD access + WITH REFRESH**（JS SDK 前端）。Custom API 接受原生 Bearer JWT，通过 `$auth` 建立 NGAC 上下文，并提供 `POST /auth/logout` 完成账号级即时登出；原始 token 不进入业务表。
 - 授权使用 **NGAC（Next Generation Access Control）** 图模型：`node` + `assign` / `assoc` / `prohibit` 三类带属性策略边，另以无属性轻量 `govern` 表达资源 object 到 OA 的固定治理关系。
 - 提供数据驱动的类型化标签：不可变命名类型、全局标签定义、接口默认值、递归运行时校验和权限过滤 selector；不支持 `result`，基础标量是 `str / float / bool / datetime / record / range<min,max>`。
 - 支持永久（`until = NONE`）与有限期（`until = 未来时间`）的授权和禁止。
@@ -20,7 +20,7 @@
 
 ```text
 JS SDK: signup / signin / WITH REFRESH / revoke / invalidate
-        │
+        │                         Custom API: POST /auth/logout
         │  Authorization: Bearer <原生 access JWT>
         ▼
 SurrealDB HTTP: /api/ngac/main/<route>
@@ -75,7 +75,7 @@ framework/surql/
   46_graphql_readonly.surql   # GraphQL 只读视图、$auth 上下文与 Schema 白名单
   47_type_ddl.surql           # 原生类型（DEFINE TYPE）请求队列
   48_tag_lifecycle.surql      # 类型废弃、全量预检、迁移与审计
-  50_api_routes.surql         # 38 条 DEFINE API 路由（方法级 PERMISSIONS 钩子）
+  50_api_routes.surql         # 39 条 DEFINE API 路由（方法级 PERMISSIONS 钩子）
   51_api_policy_routes.surql  # /auth/routes 清单与 /admin/routes|scopes|fields 配置接口
 
 example/seed/
@@ -149,6 +149,7 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 
 - 这是**应用级用户表，同时也是原生 RECORD access 的目标表**。JS SDK 通过 `DEFINE ACCESS app_user` 对同一批记录执行原生 SIGNUP/SIGNIN；Custom API 通过 `GET /auth/me` 提供身份上下文。
 - 字段：`username`（唯一索引）、`name`、`password_hash`（Argon2id，`crypto::argon2::generate` 生成，`crypto::argon2::compare` 校验）、`active`、`tenant`、`group`、`node`（对应 NGAC `user` 节点）。
+- 登录状态直接保存在用户行：`login_state` 为 `online/offline`，`last_login_at` 为最近登录或 refresh 时间，`auth_tokens` 只保存未过期 access token 的 `{jti, exp, revoked}`。不新增认证状态表，不保存原始 access/refresh token；`auth_tokens` 和密码哈希不进入 `/auth/me`、管理员 DTO 或 GraphQL 公共字段。
 - 用户可属于多个 UA，成员关系通过 `user -> assign -> ua` 表达（支持有限期 `until`）。
 
 ### 4.5 原生 grant
@@ -244,10 +245,12 @@ up(node) = 从 node 出发沿活跃 assign 与轻量 govern 向上可达的所�
    - `object_attributes`：对象侧可达 OA（含 object 自身）
    - `required_pcs`：对象侧可达 PC
 3. 若无可达 UA → `no_user_attribute`；若无可达 OA → `no_object_attribute`；若 `required_pcs` 为空 → `object_not_governed`（无 PC 治理则拒绝）。
-4. **Deny 优先**：查找 `prohibit`，条件为活跃、`in ∈ user_closure`、`out ∈ object_closure`、`op ∈ ops`。命中即返回 `prohibition`，并带 `blocking` 证据。
+4. **Deny 优先**：查找 `prohibit`，条件为活跃、`in ∈ user_closure`、`out ∈ object_closure`、`op ∈ ops`。命中即返回 `prohibition`；完整阻塞证据由 `explain()` 计算。
 5. 查找活跃 `assoc`：`in ∈ user_closure`、`out ∈ object_closure`、`op ∈ ops`。没有则 `no_association`。
-6. 计算覆盖 PC：`covered_pcs = ⋃ pcs_of(assoc.out)`（活跃关联头 OA 可达的 PC 集合；只走活跃 assign 边）。
+6. 计算覆盖 PC：`covered_pcs = ⋃ pcs_of(assoc.out)`。实现把所有活跃关联头 OA 作为起点执行一次多源 BFS，共享 visited 与同一个 `evaluated_at`，保留最短深度语义，不再为每个 OA 分别递归求闭包。
 7. 若 `required_pcs` 全部被覆盖 → 允许；否则返回 `pc_not_covered`，`blocking` 中列出缺失 PC。
+
+普通 `fn::ngac::check()` 只返回 `allowed / reason / op / user_node / object_node / evaluated_at`；完整闭包、过期证据和阻塞点只在 `fn::ngac::explain()` 中计算。递归函数显式传递同一个时间戳，避免多层读取时间和到期边界漂移。
 
 > 设计要点：PC 覆盖不足用于防止“对象被额外挂在更严格 PC 分支下，却只通过父级 OA 的关联访问”。样例中 `oa_acme_restricted` 同时挂在 `oa_acme_general` 与 `pc_acme_restricted` 下：普通成员关联只到 `oa_acme_general`，覆盖 `pc_acme`，缺少 `pc_acme_restricted`，因此被拒；管理员显式关联 `oa_acme_restricted` 时，其关联头 OA 同时可达两个 PC，才能通过。
 
@@ -298,20 +301,19 @@ up(node) = 从 node 出发沿活跃 assign 与轻量 govern 向上可达的所�
 ### 6.1 原生 RECORD access + WITH REFRESH
 
 - `30_auth_authz.surql` 定义 `DEFINE ACCESS app_user ... WITH REFRESH`，access 15 分钟，grant/session 30 天。
-- 现有 seed 用户的 `password_hash` 可直接用于原生 SIGNIN；SIGNUP 块使用 Argon2id 哈希密码，并创建 `app_user`、NGAC user node 和默认 `ua_acme_member` ASSIGN。
-- JS SDK 调用 `signup()` / `signin()`，通过 `auth` 事件跟踪自动续期后的 token 对；其他数据请求只调用 Custom API。
-- HTTP 层先验证原生 Bearer JWT，`fn::mw::auth` 再读取 `$auth` 指向的 `app_user`，校验 active/node/tenant 并建立上下文。
-- `GET /auth/me` 提供身份上下文；注册、登录、续期和登出由 JS SDK 调用原生 RECORD access 能力完成。
-- 封装 `logout()` 内部通过 SDK `revoke()` 撤销 refresh grant，再 `invalidate()` 清理当前连接。`ACCESS ... SHOW / REVOKE` 不能放进 `DEFINE FUNCTION`、`DEFINE API THEN` 或 `DEFINE EVENT`，因此不把 revoke 包装成 SurQL 自定义接口。
-- **限制**：上述登出不等于已签发 access JWT 在所有连接上即时全局失效；若需要该能力，应增加 `AUTHENTICATE + jti` 状态校验。
+- 现有 seed 用户的 `password_hash` 可直接用于原生 SIGNIN；SIGNUP 块使用 Argon2id 哈希密码，并创建 `app_user`、NGAC user node 和默认 `ua_acme_member` ASSIGN。注册和登录成功后，用户行写入 `login_state = online` 与 `last_login_at`。
+- JS SDK 调用 `signup()` / `signin()`，通过 `auth` 事件跟踪自动续期后的 token 对；业务数据请求和数据库登出调用 Custom API。
+- HTTP 层先验证原生 Bearer JWT，`AUTHENTICATE` 再校验账号状态与 access `jti`。首次见到的 jti 表示原生登录或 refresh 刚签发了 token：追加 `{jti, exp, revoked:false}`、清理过期摘要并更新 `last_login_at`；普通 API 请求只校验，不重复更新时间。
+- `POST /auth/logout` 把账号置为 `offline`，并将全部未过期 jti 标为 `revoked:true`。随后原生 `revoke()` 撤销当前 refresh grant，`invalidate()` 清理 SDK 连接。账号级登出让所有设备上已经签发的 access token 立即失效，旧 refresh 也不能重放。
+- 重新登录只追加新 token 摘要，不清除旧 jti 的撤销状态，因此旧 token 不会复活。过期摘要由后续认证请求清理；原始 access/refresh token 永不入库。
 
 ### 6.2 Bearer 传输与 grant 运维
 
-Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 层先完成认证，middleware 使用 `$auth`，不会把 token 当业务数据查询。
+Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 层先完成认证，`AUTHENTICATE` 和 middleware 再使用 `$auth` 与当前 `app_user`，不会把原始 token 当业务数据保存。
 
-- `GET /auth/me` 返回的身份和权限上下文由原生 `$auth` 实时解析。
-- 原生 grant 的清理和撤销通过 SurrealDB `ACCESS ... PURGE` / `ACCESS ... REVOKE` 运维语句处理，不属于业务 Custom API。
-- `/auth/me` 只返回 `context` 和 `user`，不返回应用 session 或 token。
+- `GET /auth/me` 返回 `context`、安全投影后的 `user` 与 `routes`，其中用户投影只增加 `login_state` 和 `last_login_at`，不暴露 `auth_tokens` 或密码哈希。
+- 原生 grant 的清理和撤销通过 SurrealDB `ACCESS ... PURGE` / `ACCESS ... REVOKE` 运维语句处理；前端只调用 SDK `revoke()`，不接触这些管理语句。
+- `fn::mw::auth` 继续校验 active/node/tenant 并建立 NGAC 上下文；`AUTHENTICATE` 负责账号 online/offline 和 jti 撤销，职责互不替代。
 
 ### 6.3 受信任上下文 `ctx`
 
@@ -332,7 +334,7 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 }
 ```
 
-- `/auth/me` 返回上述 `context` 与完整 `user`，身份上下文由 `$auth` 和数据库当前记录生成。
+- `/auth/me` 返回上述 `context` 与安全投影后的 `user`（含 `login_state`、`last_login_at`），身份上下文由 `$auth` 和数据库当前记录生成。
 - `platform_admin` 每次都从 NGAC 图实时计算：`user_node` 是否通过活跃 assign 边可达 `node:ua_platform_superadmin`，不依赖可伪造的 token claim。
 - `X-Tenant` 请求头可切换当前租户作用域（默认使用用户 `home_tenant`）；租户不存在/被停用会在中间件直接 403；但具体数据访问仍会经过各接口的 NGAC/管理权限检查，不能仅靠切换 header 越权。
 
@@ -365,7 +367,7 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 
 ## 8. Custom API 路由与服务
 
-### 8.1 路由清单（38 条 `DEFINE API`）
+### 8.1 路由清单（39 条 `DEFINE API`）
 
 前缀：`/api/ngac/main`。**每个方法级块都带 `PERMISSIONS WHERE fn::route::allow('<key>')`**，路由身份（`api:<method>:<path>`）在定义处写死——因为 `$request` 里没有 path/uri，全局 middleware 看不到路由身份。
 
@@ -379,7 +381,8 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 
 | 方法与路径 | 权限/说明 |
 | --- | --- |
-| `GET /auth/me` | 返回 `context`、投影后的 `user` 与 `routes` 清单 |
+| `GET /auth/me` | 返回 `context`、含登录状态/时间的安全用户投影与 `routes` 清单 |
+| `POST /auth/logout` | 账号置为 offline 并撤销全部未过期 access jti；前端再执行原生 refresh grant 撤销与连接清理 |
 | `GET /auth/routes` | 当前调用者的 UI / API 清单（`route_policy` + NGAC 图裁剪结果），前端路由据此渲染 |
 | `GET /admin/routes`、`POST /admin/routes` | 路由策略列表 / upsert，仅平台超管 |
 | `GET /admin/scopes`、`POST /admin/scopes` | 行范围策略列表 / upsert，仅平台超管 |
@@ -484,19 +487,11 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 
 **运行时前提**：4.0 把 `/graphql` 计入 record 用户的可执行查询能力。`--deny-arbitrary-query record,guest`（加固预设）下 record 用户访问 `/graphql` 返回 `403 The HTTP route 'graphql' is forbidden`；要开放只读查询需改成 `--deny-arbitrary-query guest`（只读查询预设）。基础表的 `PERMISSIONS NONE` 始终拦住直接读表。由于高权限 `ext::ngac_ddl` 不应与 RECORD 任意 `/sql` 共存，GraphQL 只读验证实例不安装该扩展，也不承担 DDL 管理；但导入包含 `ext::` 函数体的框架仍需 `--allow-experimental surrealism` 打开解析能力，无需 bucket、BINDINGS 或 `--allow-net`。CI 用独立的 `graphql` 作业在 18003 验证查询，加固作业仍验证"客户端只能走 Custom API"的边界。
 
-**成本**：行级谓词按行求值，每行都会重建一次上下文并走一次 NGAC 闭包；视图查询应配合 `where` / `limit` / 游标分页，不建议无过滤全量拉取。若后续 4.x 支持函数投影，可把这三条谓词直接暴露为函数字段，视图可保留为兼容层。
+**成本**：行级谓词按行求值。`gql_resource` 使用轻量 `fn::gql::principal()`，只重建当前用户与 user node，不再为每行计算用不到的 `platform_admin` 闭包；`gql_node` 和 `gql_entity_tag` 因管理角色判断继续使用完整 `fn::gql::ctx()`。视图查询应配合 `where` / `limit` / 游标分页，不建议无过滤全量拉取。
 
-### 8.6 原生类型（`DEFINE TYPE`）与唯一 WASM 提权通道
+### 8.6 原生类型（`DEFINE TYPE`）与唯一 WASM 执行通道
 
-`47_type_ddl.surql` 把运行时建类型做成申请、审批、同步执行三段式。普通 RECORD 会话不能在 Custom API、函数或 EVENT 中执行 DDL；宿主事务扩展也继承调用者身份。本项目因此使用**显式 root HTTP 代理**，而不是把扩展误当成自动提权函数。
-
-| 事实（4.0.0 实测） | 结果 |
-| --- | --- |
-| Custom API / `DEFINE FUNCTION` / `DEFINE EVENT` 中由 RECORD 发起 DDL | `IAM error`，函数和事件不会 definer/root 提权 |
-| root 调 `ext::probe::sql("DEFINE TYPE …")` | 成功，使用调用者事务 |
-| RECORD 调同一个 `ext::probe::sql(...)` | `IAM error`，普通扩展导出不会换身份 |
-| RECORD 间接受限调用 `apply_type(name, body)` | 成功；权限来自 ABI 5 BINDINGS 中的 root 凭据和另一次 `/sql` 请求 |
-| `apply_type` 收到第二条语句或非法类型文法 | 返回 `ERR`，root HTTP 请求尚未发出 |
+`47_type_ddl.surql` 把运行时建类型做成申请、超管审批、同步执行三段式。实际 DDL 只能经 `ext::ngac_ddl::apply_type()`，由数据库级 `EDITOR` 身份回连本实例 `/sql` 完成；没有第二执行器或手工审批通道。
 
 队列的三个阶段是：
 
@@ -513,20 +508,20 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 
    `fn::ddl::spec_error()` 递归校验嵌套、标识符、字段数量、union/case 数量和深度，`fn::ddl::render_spec()` 稳定渲染（object 键按字典序）。
 2. **审批**：`POST /admin/types/requests/:id/approve|reject` 只允许 `platform_admin`。批准先记录 `approved_by / approved_at / decision_note`，驳回只写 `rejected`，不会执行扩展。
-3. **同步落库**：批准立即调用 `fn::ddl::apply_one(ctx, id)` → `ext::ngac_ddl::apply_type(name, body)`。WASM 再次完整解析类型文法，然后以 root Basic Auth 回连同一实例 `/sql`，只执行一条 `DEFINE TYPE OVERWRITE`。成功返回 `applied`；失败返回 `502 ddl_extension_apply_failed` 并持久化 `failed / error`。`manual` 与事件自动登记的 `tag_type` 请求共用这一条通道。
+3. **同步落库**：批准立即调用 `fn::ddl::apply_one(ctx, id)` → `ext::ngac_ddl::apply_type(name, body)`。WASM 再次完整解析类型文法，然后以数据库级 `ngac_ddl_editor` 的 Basic Auth 回连同一实例 `/sql`，只执行一条 `DEFINE TYPE OVERWRITE`。成功返回 `applied`；失败返回 `502 ddl_extension_apply_failed` 并持久化 `failed / error`。手工 spec 与事件自动登记的 `tag_type` 枚举请求共用这一条通道。
 
-#### 普通宿主事务不提权，显式 root 代理才提权
+#### 数据库级最小权限代理
 
-`Host::sql()` 使用调用者上下文的子上下文，`queries/write` 能力只放宽“能不能调用宿主”，不会改变“以谁的身份调用”。因此 `ext::probe::sql()` 是权限模型探针，**不是本项目的提权路径**。
+执行链路由以下边界共同约束：
 
-唯一执行器 `apply_type()` 使用另一组机制：
+1. 安装器生成随机密码的数据库级 `ngac_ddl_editor`，角色为 `EDITOR`。它能执行本数据库类型 DDL，但不能管理 IAM 用户，也不能跨数据库。
+2. 随机凭据保存在 `PERMISSIONS NONE` 的 `extension_secret:ngac_ddl`。ABI 5 BINDINGS 只保存从该记录读取用户名和密码的 SELECT 表达式，`INFO FOR DB` 不展开密码字面量。
+3. 服务端允许 `--allow-experimental surrealism`、受控 bucket 目录和唯一 loopback target；扩展 definition 再开放 `http::post` 与同一个 target。
+4. WASM 递归下降解析 name/body，覆盖 renderer 的 scalar、enum、record、array、option、set、union、object 全部词汇。出现多余 token、第二条语句、非法空格、坏泛型或未知类型时返回 `ERR`，不发 HTTP。
+5. 校验通过后才经宿主 `http::post` 发起数据库 EDITOR `/sql` 请求，并递归检查所有响应 `status` 都为 `OK`。返回值统一为 `OK <statement>` 或 `ERR <reason>`，使 SurQL 能同步写回成功/失败状态。
+6. 扩展只导出安装健康检查 `add()` 和业务函数 `apply_type()`；不导出任意 SQL 或查询能力。`CAPABILITIES` 只保留 `write/http::post/net`，并设置 16 MiB 内存和 10 秒超时。
 
-1. 归档以 ABI 5 声明 `endpoint / ns / db / root_user / root_pass` BINDINGS。
-2. 服务端允许 `--allow-experimental surrealism`、bucket 目录和 `--allow-net 127.0.0.1:18000`；扩展 definition 再开放 `http::post` 与同一个 loopback target。
-3. WASM 递归下降解析 name/body，覆盖 renderer 的 scalar、enum、record、array、option、set、union、object 全部词汇。出现多余 token、第二条语句、非法空格、坏泛型或未知类型时返回 `ERR`，不发 HTTP。
-4. 校验通过后才经宿主 `http::post` 发起 root `/sql` 请求，并递归检查所有响应 `status` 都为 `OK`。返回值统一为 `OK <statement>` 或 `ERR <reason>`，使 SurQL 能同步写回成功/失败状态。
-
-**一致性边界**：root `/sql` 是独立 HTTP 事务，DDL 已提交后，调用者后续失败不能回滚它。若回执没有完成、请求停在 `approved`，可对同一个 approve API 重试；重试调用 `apply_type`，并通过 `DEFINE TYPE OVERWRITE` 保证幂等。
+**一致性边界**：扩展 `/sql` 是独立 HTTP 事务，DDL 已提交后，调用者后续失败不能回滚它。若回执没有完成、请求停在 `approved`，可对同一个 approve API 重试；重试仍调用 `apply_type`，并通过 `DEFINE TYPE OVERWRITE` 保证幂等。
 
 落库链路的 SurQL 与扩展函数分工如下：
 
@@ -543,29 +538,28 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 | `fn::ddl::built_statement(row)` | spec 重新渲染或机器枚举校验，生成执行输入 |
 | `fn::ddl::pending(limit)` | 预览尚未完成的 `approved` 请求，不执行它们 |
 | `fn::ddl::apply_one(ctx, id)` | 再次验证平台超管，调用扩展并写 `applied/failed`、`applied_definition`、`applied_via=extension` |
-| `ext::ngac_ddl::apply_type(name, body)` | WASM 完整文法校验 + 显式 root `/sql` 代理；唯一实际 DDL 执行器 |
+| `ext::ngac_ddl::apply_type(name, body)` | WASM 完整文法校验 + 数据库 EDITOR `/sql` 代理；唯一实际 DDL 执行器 |
 
-`scripts/install_extension.py` 负责部署时定义扩展、bucket、BINDINGS 和能力。扩展缺失或执行失败时，审批返回 `502 ddl_extension_apply_failed` 并保存 `failed` 回执。
+`scripts/install_extension.py` 负责部署数据库 EDITOR、受保护凭据、扩展、bucket、表达式 BINDINGS 和最小能力。扩展缺失或执行失败时，审批返回 `502 ddl_extension_apply_failed` 并保存 `failed` 回执。
 
-`scripts/e2e_test.py` 验证审批同步落库、复合类型、注入拒绝、失败回执、自动枚举和重试边界；`scripts/verify_extension.py` 在独立 probe 实例验证普通事务的 RECORD/root 权限差异以及显式代理的完整类型文法。`scripts/validate_types.py` 校验 spec renderer、扩展执行函数、原生会话配置和成功回执的 `applied_via=extension`。
+`scripts/e2e_test.py` 验证审批同步落库、复合类型、注入拒绝、失败回执、自动枚举和重试边界；`scripts/verify_extension.py` 在独立 probe 实例验证数据库 EDITOR 的 IAM/跨库负例、INFO 秘密保护、无任意 SQL 导出和完整类型文法。`scripts/validate_types.py` 校验 spec renderer、扩展执行函数、原生会话配置和成功回执的 `applied_via=extension`。
 
 `type_ddl_from_tag_type` 事件在注册 `kind = "enum"` 的命名类型时只登记一条候选，不直接建类型。平台超管审批后仍由同一个扩展同步落库，随后可通过 `enum::values(name)` 读取顺序枚举。
 
 扩展运行构件的落地顺序是：
 
-1. 服务端带 `--allow-experimental surrealism` 启动，并用 `SURREAL_BUCKET_FOLDER_ALLOWLIST=<目录>` 放行 file bucket；root 回连目标同时由服务端 `--allow-net` 和 extension `CAPABILITIES.net` 授权。package `allow_net` 声明归档的默认 loopback 目标，安装器按实际 URL 生成 extension 网络授权。
+1. 服务端带 `--allow-experimental surrealism` 启动，并用 `SURREAL_BUCKET_FOLDER_ALLOWLIST=<目录>` 放行 file bucket；回连目标同时由服务端 `--allow-net` 和 extension `CAPABILITIES.net` 授权。安装器按实际 URL 生成单一网络授权。
 2. 用 `wasm32-wasip2` 构建 guest。`extensions/probe/build.ps1` 完成编译、组件层 `init` 导出剥离、validate 和 `.surli` 打包；最终归档随仓库追踪，CI 不依赖本机临时构建产物。
-3. `scripts/install_extension.py` 重算 `sha256(MANIFEST)`，以 `UNSIGNED` 开发模式定义 `ext::ngac_ddl`，并注入 ABI 5 BINDINGS。生产应改为签名归档、受控 secret 和独立高权限凭据。
-4. `CAPABILITIES` 只开放必要的 `queries/write/http::post/net`。这些能力本身不提权；显式代理的权限来自另一次 root HTTP 请求。
-5. 业务实例必须保持 `--deny-arbitrary-query record,guest`。如果 RECORD 可任意 `/sql`，高权限扩展导出可能被直接触达；GraphQL 只读验证实例不安装该扩展。
+3. `scripts/install_extension.py` 重算 `sha256(MANIFEST)`，以 `UNSIGNED` 开发模式定义 `ext::ngac_ddl`，并注入 ABI 5 表达式 BINDINGS。生产应使用签名归档、受控 secret 管理和供应链审查。
+4. 业务实例必须保持 `--deny-arbitrary-query record,guest`。GraphQL 只读验证实例不安装 DDL 扩展。
 
-BINDINGS 的 `sensitive=true` 不等于对 owner 加密，root 仍可能从 definition 看到字面量。不得把 root 参数、任意 SQL 或扩展直连接口暴露给前端。路由/行/字段策略由 `fn::route::allow()` / `fn::row::visible()` / `fn::field::project*()` 在库内执裁，扩展只承担受限 DDL 执行。
+数据库 EDITOR 参数、受保护凭据和扩展管理接口都不暴露给前端。路由/行/字段策略由 `fn::route::allow()` / `fn::row::visible()` / `fn::field::project*()` 在库内执裁，扩展只承担受限 DDL 执行。
 
 授权使用 NGAC：`fn::ddl::can_request` 复用 `fn::authz::is_tenant_admin` / `is_group_admin` 与 `ctx.platform_admin`；`fn::ddl::visible` 决定列表可见范围，审批直接复用同一套 NGAC 管理判定。
 
 ### 8.7 全局 API middleware 与库级常量
 
-`50_api_routes.surql` 顶部有一条 `DEFINE CONFIG OVERWRITE API`，给全部 31 条路由统一挂了 `api::timeout(15s)` 和 CORS 响应头（`Access-Control-Allow-Origin / -Headers / -Methods`）。端点自己的 `MIDDLEWARE` 会在这条全局配置之上叠加，因此 `fn::mw::auth()` 仍然逐路由执行；`/health` 与浏览器预检（`OPTIONS`）落在各路由的 `FOR any PERMISSIONS FULL` 上，不受登录门槛影响。
+`50_api_routes.surql` 顶部有一条 `DEFINE CONFIG OVERWRITE API`，给全部 39 条路由统一挂了 `api::timeout(15s)` 和 CORS 响应头（`Access-Control-Allow-Origin / -Headers / -Methods`）。端点自己的 `MIDDLEWARE` 会在这条全局配置之上叠加，因此 `fn::mw::auth()` 仍然逐路由执行；`/health` 与浏览器预检（`OPTIONS`）落在各路由的 `FOR any PERMISSIONS FULL` 上，不受登录门槛影响。
 
 `20_ngac_core.surql` 顶部用 `DEFINE PARAM` 定义库级常量：`$ngac_ops`（`read/write/delete/manage`）和 `$max_nesting_depth`（16）。op 词表与嵌套深度集中在一处定义，NGAC 校验函数统一引用这些参数。
 
@@ -594,11 +588,11 @@ BINDINGS 的 `sensitive=true` 不等于对 owner 加密，root 仍可能从 defi
 
 `GET /search?q=` 建在 `resource.search_text` 上，一个 `DEFINE ANALYZER ngac_text`（`TOKENIZERS class, camel` + `FILTERS lowercase, ngram(2,2)`）配一个 `FULLTEXT ... BM25(1.2,0.75)` 索引。三个实现约束：
 
-- **4.0.0 只接受单列 `FULLTEXT` 索引**（多列报 `Expected one column, found 2`），所以标题与正文投影进 `search_text`，由资源服务函数在创建/更新时写入，`validate_data.py` 断言 `search_text == title + ' ' + content` 防止漂移。没有用 EVENT 维护：`resource_change_event` 监听所有 UPDATE，事件里再写一行会凭空多出一条时间线。
+- **4.0.0 只接受单列 `FULLTEXT` 索引**（多列报 `Expected one column, found 2`），所以标题与正文通过原生存储型 `VALUE title + ' ' + content` 投影进 `search_text`。创建和更新由引擎同步维护，服务函数不重复赋值，也不需要 EVENT UPDATE 制造第二条变更时间线；`validate_data.py` 同时断言字段定义和实际值。
 - **CJK 需要 ngram**：`class` 分词器把连续中文当一个 token（`财务手册` 是一个词），查询 `财务` 根本不匹配；`ngram(2,2)` 让二字子串可命中，同时保持英文召回。代价是分词量约为词数的 2 倍。
 - **MATCHES 运算符只能吃函数参数**：`@@ $q` 可行；`LET $q2 = $q` 后再用会报 `stale IR id: ir_lower::expr: value`，`@1@ <string>$q` 会丢掉 MATCHES 子句（`no MATCHES clause found`），`$req.query.q` 也不行。因此拆成 `fn::search::hits($q, $tenant, $group, $platform, $limit)`（只做检索，`$q` 是形参）和 `fn::api::search($req)`（校验、作用域、NGAC 过滤、投影）。
 
-检索顺序固定为「作用域过滤 → 全文匹配 → NGAC 读权限」：全文谓词必须待在 `WHERE` 里，事后在 SurrealQL 里过滤会把全库打分一遍；命中后再逐条 `fn::resource::can_read`，所以跨租户文档和 PROHIBIT 掉的文档都不会出现在结果里（e2e 有对应用例）。`limit` 来自查询串，永远是字符串，需要 `type::int()` 显式转换，非数字返回 `invalid_search_limit`。
+检索顺序固定为「作用域过滤 → 全文匹配 → NGAC 读权限」：全文谓词必须待在 `WHERE` 里，命中后由 `fn::row::filter()` 批量读取一次行策略，再逐行执行 NGAC 判定；响应由 `fn::field::project_all()` 共享一次字段策略与角色计算。跨租户文档和 PROHIBIT 掉的文档都不会出现在结果里（e2e 有对应用例）。`limit` 来自查询串，永远是字符串，需要 `type::int()` 显式转换，非数字返回 `invalid_search_limit`。
 
 ### 8.10 数据驱动的三层策略：路由 / 行 / 字段
 
@@ -632,18 +626,18 @@ FOR get
 **行与字段的实际接线**（`42_api_services_resources.surql`）：
 
 ```surql
--- 列表：先按作用域取候选，再逐行过策略，最后投影字段
+-- 列表：先按作用域取候选；每批读取一次行策略、一次字段策略
 LET $rows = SELECT * FROM resource WHERE <scope predicate>;
-LET $visible = array::filter($rows, |$r| fn::row::visible($ctx, "resource", $r));
+LET $visible = fn::row::filter($ctx, "resource", $rows);
 RETURN fn::http::ok(200, { count: array::len($visible),
-  resources: array::map($visible, |$r| fn::field::project_all($ctx, "resource", $r)) });
+  resources: fn::field::project_all($ctx, "resource", $visible) });
 
 -- 写入：先过 NGAC 可写，再过字段写策略，命中即 403 field_forbidden
 LET $denied = fn::field::guard_write($ctx, "resource", $body);
 IF $denied != NONE { RETURN fn::http::error(403, "field_forbidden", "...", {fields: $denied}) };
 ```
 
-字段投影用 `object::entries` / `object::from_entries` / `object::remove` 构造副本，`read_action = "hide"` 时移除键、`"mask"` 时替换为 `mask` 文本；写入守卫只接受白名单内的键，`write_role = "none"` 表示该列对任何调用者都只读。
+`fn::row::filter()` 对一批候选只读取一次 `row_scope`；`fn::field::project_all()` 对一批响应只读取一次字段策略，并只评估一次角色，再把同一组掩码应用到每行。单行读取仍可使用对应的单行入口。字段投影用 `object::entries` / `object::from_entries` / `object::remove` 构造副本，`read_action = "hide"` 时移除键、`"mask"` 时替换为 `mask` 文本；写入守卫只接受白名单内的键，`write_role = "none"` 表示该列对任何调用者都只读。路由清单直接复用已读取的策略行与现有 `ctx`，不逐行重查策略和用户。
 
 **为什么不打开表级 `PERMISSIONS`**：本项目刻意保持表权限关闭（`PERMISSIONS NONE` + 服务函数），因为行级 `PERMISSIONS` 会在每次查询（含 GraphQL、含内部计数）上多求值一次，且难以对「为什么这行不可见」给出统一审计口径；把行/列策略集中在服务函数里，策略变更只影响那几个函数，行为与审计解释保持一致。
 
@@ -660,8 +654,8 @@ IF $denied != NONE { RETURN fn::http::error(403, "field_forbidden", "...", {fiel
 5. **`type::table()` 返回 `table` 类型而非字符串**：不能用 `type::table($v) = "node"` 做等值判断；代码用 `<string>$v` 前缀（如 `node:` / `app_user:` / `resource:`）判断。
 6. **自动生成 record key 不含连字符**：`rand::uuid::v7()` 的连字符会触发 SurrealDB record ID 反引号转义，因此资源 object 节点和默认节点 key 使用去掉 `-` 的 UUID。
 7. **多方法路由块语法**：`DEFINE API OVERWRITE '/path' FOR any PERMISSIONS FULL FOR get ... MIDDLEWARE ... PERMISSIONS FULL THEN { ... } FOR post ...;`。
-8. **服务端启动**：设置 `SURREAL_BUCKET_FOLDER_ALLOWLIST=<仓库>/extensions/probe/dist`，再执行 `surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root --log warn --deny-arbitrary-query record,guest --allow-experimental surrealism --allow-net 127.0.0.1:18000`。禁止 RECORD/GUEST 任意查询是 root 代理实例的必要边界；Surrealism、bucket 和 loopback 网络是必需运行配置；`versioned=true` 是历史接口前提，`retention=90d` 是版本快照保留期。CI/Pages 使用相同的临时存储参数，但不保留 Action 结束后的数据。
-9. **扩展先于框架导入**：安装 `zstandard==0.23.0` 后运行 `python scripts/install_extension.py`，再运行 `import_surql.py`。安装脚本重算 digest 并定义 `ext::ngac_ddl`；扩展不可用时，DDL 请求返回失败并记录错误回执。
+8. **服务端启动**：设置 `SURREAL_BUCKET_FOLDER_ALLOWLIST=<仓库>/extensions/probe/dist`，再执行 `surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.0.1:18000 --user root --pass root --log warn --deny-arbitrary-query record,guest --allow-experimental surrealism --allow-net 127.0.0.1:18000`。禁止 RECORD/GUEST 任意查询是数据库 EDITOR 代理实例的必要边界；Surrealism、bucket 和 loopback 网络是必需运行配置；`versioned=true` 是历史接口前提，`retention=90d` 是版本快照保留期。CI/Pages 使用相同的临时存储参数，但不保留 Action 结束后的数据。
+9. **扩展安装与 reset 顺序**：安装 `zstandard==0.23.0` 后运行 `python scripts/install_extension.py`。安装脚本重算 digest、创建数据库 EDITOR 和受保护凭据并定义 `ext::ngac_ddl`。使用 `import_surql.py --reset` 时必须先 reset 导入再安装扩展，因为 reset 会重建 namespace；扩展不可用时，DDL 请求返回失败并记录错误回执。
 
 ## 10. 扩展指南
 

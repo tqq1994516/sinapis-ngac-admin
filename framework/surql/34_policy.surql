@@ -97,11 +97,23 @@ DEFINE FUNCTION OVERWRITE fn::route::allow($key: string) -> bool {
   RETURN fn::policy::role_ok($user.node, $user.tenant, $user.group, $p.mode);
 };
 
+-- Evaluate an already-fetched policy for the manifest. This avoids repeating the
+-- policy lookup and $auth user query for every row; PERMISSIONS still uses allow().
+DEFINE FUNCTION OVERWRITE fn::route::manifest_allow($ctx: object, $p: object) -> bool {
+  IF $p.mode = "ngac" {
+    IF $p.node = NONE OR $p.op = NONE OR $ctx.user_node = NONE {
+      RETURN false;
+    };
+    RETURN fn::ngac::check($ctx.user_node, $p.node, $p.op).allowed = true;
+  };
+  RETURN fn::policy::role_ok($ctx.user_node, $ctx.tenant_id, $ctx.group_id, $p.mode);
+};
+
 -- The manifest the browser router consumes: only the keys this caller may use.
 DEFINE FUNCTION OVERWRITE fn::route::manifest($ctx: object) -> object {
-  LET $rows = SELECT key, kind, label, description, parent, sort
+  LET $rows = SELECT key, kind, label, description, parent, sort, mode, node, op
     FROM route_policy WHERE enabled = true ORDER BY sort ASC, key ASC;
-  LET $allowed = array::filter($rows, |$r| fn::route::allow($r.key));
+  LET $allowed = array::filter($rows, |$r| fn::route::manifest_allow($ctx, $r));
   LET $ui = array::filter($allowed, |$r| $r.kind = "ui");
   LET $api = array::filter($allowed, |$r| $r.kind = "api");
   RETURN {
@@ -143,14 +155,11 @@ DEFINE FUNCTION OVERWRITE fn::row::scope_match($ctx: object, $row: object) -> bo
   RETURN false;
 };
 
--- Row visibility for one already-fetched record. `ngac` is the default and keeps
--- the original behaviour: the record's own object node decides, with the tenant
--- scope as fallback for rows that carry no node.
-DEFINE FUNCTION OVERWRITE fn::row::visible($ctx: object, $table: string, $row: object) -> bool {
+-- Evaluate a row with an already-resolved strategy.
+DEFINE FUNCTION OVERWRITE fn::row::visible_with_strategy($ctx: object, $strategy: string, $row: object) -> bool {
   IF $row = NONE OR $row = NULL {
     RETURN false;
   };
-  LET $strategy = fn::row::strategy($table);
   IF $strategy = "all" {
     RETURN true;
   };
@@ -164,6 +173,24 @@ DEFINE FUNCTION OVERWRITE fn::row::visible($ctx: object, $table: string, $row: o
     RETURN fn::resource::can_read($ctx.user_node, $row.node);
   };
   RETURN fn::row::scope_match($ctx, $row);
+};
+
+-- Row visibility for one already-fetched record.
+DEFINE FUNCTION OVERWRITE fn::row::visible($ctx: object, $table: string, $row: object) -> bool {
+  RETURN fn::row::visible_with_strategy($ctx, fn::row::strategy($table), $row);
+};
+
+-- Batch visibility reads the strategy once instead of performing the same
+-- row_scope lookup for every candidate in list/search responses.
+DEFINE FUNCTION OVERWRITE fn::row::filter($ctx: object, $table: string, $rows: array) -> array {
+  LET $strategy = fn::row::strategy($table);
+  IF $strategy = "all" {
+    RETURN $rows;
+  };
+  IF $strategy = "none" {
+    RETURN [];
+  };
+  RETURN array::filter($rows, |$row| fn::row::visible_with_strategy($ctx, $strategy, $row));
 };
 
 -- ---------------------------------------------------------------------------
@@ -186,19 +213,9 @@ DEFINE FUNCTION OVERWRITE fn::field::role_ok($ctx: object, $role: string) -> boo
   RETURN fn::policy::role_ok($ctx.user_node, $ctx.tenant_id, $ctx.group_id, $role);
 };
 
--- Mask or drop the fields this caller may not read. Runs after the row filter,
--- so `node` is still available to the permission check that produced the row.
-DEFINE FUNCTION OVERWRITE fn::field::project($ctx: object, $table: string, $row: any) -> any {
-  IF $row = NONE OR $row = NULL OR !type::is_object($row) {
-    RETURN $row;
-  };
-  LET $policies = SELECT field, read_role, read_action, mask
-    FROM field_policy WHERE table_name = $table AND enabled = true;
-  IF array::len($policies) = 0 {
-    RETURN $row;
-  };
-  LET $blocked = array::filter($policies, |$p| !fn::field::role_ok($ctx, $p.read_role));
-  IF array::len($blocked) = 0 {
+-- Apply an already-evaluated set of blocked fields to one response object.
+DEFINE FUNCTION OVERWRITE fn::field::apply($row: any, $blocked: array) -> any {
+  IF $row = NONE OR $row = NULL OR !type::is_object($row) OR array::len($blocked) = 0 {
     RETURN $row;
   };
   LET $hidden = array::map(array::filter($blocked, |$p| $p.read_action = "hide"), |$p| $p.field);
@@ -217,8 +234,30 @@ DEFINE FUNCTION OVERWRITE fn::field::project($ctx: object, $table: string, $row:
   RETURN object::from_entries($pairs);
 };
 
+-- Mask or drop fields after the row filter, so `node` remains available to NGAC.
+DEFINE FUNCTION OVERWRITE fn::field::project($ctx: object, $table: string, $row: any) -> any {
+  IF $row = NONE OR $row = NULL OR !type::is_object($row) {
+    RETURN $row;
+  };
+  LET $policies = SELECT field, read_role, read_action, mask
+    FROM field_policy WHERE table_name = $table AND enabled = true;
+  LET $blocked = array::filter($policies, |$p| !fn::field::role_ok($ctx, $p.read_role));
+  RETURN fn::field::apply($row, $blocked);
+};
+
+-- A response shares one caller and one policy set. Fetch policies and evaluate
+-- role membership once, then apply the same mask to every row.
 DEFINE FUNCTION OVERWRITE fn::field::project_all($ctx: object, $table: string, $rows: array) -> array {
-  RETURN array::map($rows, |$r| fn::field::project($ctx, $table, $r));
+  IF array::len($rows) = 0 {
+    RETURN $rows;
+  };
+  LET $policies = SELECT field, read_role, read_action, mask
+    FROM field_policy WHERE table_name = $table AND enabled = true;
+  IF array::len($policies) = 0 {
+    RETURN $rows;
+  };
+  LET $blocked = array::filter($policies, |$p| !fn::field::role_ok($ctx, $p.read_role));
+  RETURN array::map($rows, |$r| fn::field::apply($r, $blocked));
 };
 
 -- Field names in $input this caller may not write (empty array = allowed).

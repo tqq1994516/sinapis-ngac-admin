@@ -7,7 +7,7 @@
 - **仅以下认证操作使用 SurrealDB JavaScript SDK**：`signup`、`signin`、恢复/续期 token，以及封装的 `logout`。
 - **所有业务操作只调用 `DEFINE API`**：`/auth/me`、资源 CRUD、`/ngac/check`、`/ngac/explain`、`/ngac/graph` 和 `/tags/*`。当前示例页面聚焦 NGAC 与资源；标签接口已通过后端 E2E 验证，可复用 `src/lib/custom-api.ts` 接入页面。
 - 前端不执行 SQL，不直接读写 `app_user`、`resource`、`node` 或策略边表，也不需要独立业务后端。
-- 页面业务层只看到一个 `logout()`；其内部组合 `revoke()` 和 `invalidate()`。
+- 页面业务层只看到一个 `logout()`；其内部先调用数据库 `POST /auth/logout`，再组合 `revoke()` 和 `invalidate()`。
 
 ## 启动
 
@@ -41,8 +41,9 @@ await db.signup({ namespace, database, access, variables });
 await db.signin({ namespace, database, access, variables });
 
 // UI 只调用 logout()，不需要知道下面这些步骤。
-await db.revoke(tokens); // 服务端撤销 refresh grant
-await db.invalidate();  // 当前 SDK 连接立即退出认证状态
+await postAuthLogout(access); // 账号 offline，并撤销全部未过期 access jti
+await db.revoke(tokens);      // 服务端撤销当前 refresh grant
+await db.invalidate();        // 当前 SDK 连接立即退出认证状态
 ```
 
 实现细节：
@@ -56,10 +57,12 @@ await db.invalidate();  // 当前 SDK 连接立即退出认证状态
 
 ## 登出的准确语义
 
-- `revoke()`：撤销 refresh grant，之后不能再换取新 token；本 smoke 已验证旧 refresh 重放失败。
-- `invalidate()`：立即使**当前 SDK 连接**退出认证状态。
-- 已签发的原生 access JWT 默认是自包含凭证。仅执行上述两步，并不意味着其他设备上已经签发的 access JWT 会立即全局失效；它仍按自身 exp 过期。
-- 如要求所有连接的 access token 都即时全局失效，需要增加 `AUTHENTICATE + jti` 状态校验或类似服务端撤销列表。本样例没有把这一限制伪装成“全局即时登出”。
+- 原生 SIGNIN 校验密码后把账号设为 `online`，SIGNUP 创建的用户也是 `online`。`last_login_at` 表示最近一次成功登录或原生 refresh 的登记时间。
+- `AUTHENTICATE` 通过首次见到的 access `jti` 区分新签发 token 与普通请求：登录和 refresh 时登记 `{jti, exp, revoked:false}` 并更新时间，普通业务请求只校验，不重复更新时间。
+- `POST /auth/logout` 把账号设为 `offline`，并将全部未过期 jti 标为 `revoked:true`。因此这是**账号级全设备即时登出**，不只是当前标签页；已签发 access 再调用业务 API 会立即得到 401。
+- 浏览器随后调用 `revoke()` 撤销当前 refresh grant，旧 refresh 不能重放；`invalidate()` 清理当前 SDK 连接。如果调用数据库登出时 access 已过期，封装会先用完整 token 对 refresh 一次，再重试数据库登出。
+- 重新登录不会清空旧 jti 的撤销标记；新 token 可以使用，旧 token 不会复活。过期 jti 会由后续认证请求清理，原始 access/refresh token 永不入库。
+- `/auth/me` 只暴露 `login_state` 和 `last_login_at` 安全投影，不返回 `auth_tokens` 或密码哈希。
 - 浏览器封装只是开发体验边界，不是安全边界：前端代码可以被查看或修改，真正的鉴权仍在数据库 Custom API 和 NGAC 函数中执行。
 
 ## 路由与页面权限
@@ -90,7 +93,7 @@ npm run build      # 生产构建
 npm run test:sdk   # 真实 WebSocket SDK + HTTP Custom API 全链路
 ```
 
-`test:sdk` 覆盖：原生注册、`$auth` 身份上下文、新用户 NGAC 权限、资源创建、封装登出、refresh 重放失败、既有 carol 登录及管理员清理。GitHub Actions 也会执行这些检查。
+`test:sdk` 覆盖：原生注册、refresh 更新登录时间、普通请求不重复更新时间、token 元数据不泄漏、`$auth` 身份上下文、新用户 NGAC 权限、资源创建、已签发 access 登出后立即失效、refresh 重放失败、重新登录不复活旧 token，以及既有 carol 登录和管理员清理。GitHub Actions 也会执行这些检查。
 
 ## GitHub Pages 部署
 

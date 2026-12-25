@@ -19,11 +19,13 @@ export const Layout = () => {
   const { has } = useRoutePolicy();
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
+  const [logoutWarning, setLogoutWarning] = useState("");
 
   async function handleLogout() {
     setBusy(true);
     try {
-      await logout();
+      const result = await logout();
+      setLogoutWarning(result.warning ?? "");
       navigate("/", { replace: true });
     } finally {
       setBusy(false);
@@ -81,6 +83,11 @@ export const Layout = () => {
           </div>
         </div>
       </header>
+      {logoutWarning ? (
+        <div role="alert" className="border-b border-amber-200 bg-amber-50 px-5 py-2 text-sm text-amber-900 sm:px-8">
+          当前连接已清理，但服务端登出未全部完成：{logoutWarning}
+        </div>
+      ) : null}
       <main className="mx-auto max-w-7xl px-5 py-6 sm:px-8">
         <Outlet />
       </main>

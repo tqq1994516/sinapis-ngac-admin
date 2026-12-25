@@ -28,7 +28,7 @@
 -- ---------------------------------------------------------------------------
 -- Caller context derived only from the native RECORD access identity
 -- ---------------------------------------------------------------------------
-DEFINE FUNCTION OVERWRITE fn::gql::ctx() -> option<object> {
+DEFINE FUNCTION OVERWRITE fn::gql::principal() -> option<object> {
   IF $auth = NONE OR $auth = NULL {
     RETURN NONE;
   };
@@ -54,9 +54,18 @@ DEFINE FUNCTION OVERWRITE fn::gql::ctx() -> option<object> {
     user_node: $user.node,
     home_tenant: $user.tenant,
     tenant_id: IF $tenant != NONE AND $tenant != NULL { $tenant.id } ELSE { NONE },
-    group_id: $group,
+    group_id: $group
+  };
+};
+
+DEFINE FUNCTION OVERWRITE fn::gql::ctx() -> option<object> {
+  LET $principal = fn::gql::principal();
+  IF $principal = NONE {
+    RETURN NONE;
+  };
+  RETURN $principal + {
     platform_admin: fn::ngac::is_member(
-      $user.node,
+      $principal.user_node,
       type::record("node", "ua_platform_superadmin")
     )
   };
@@ -100,15 +109,17 @@ DEFINE FUNCTION OVERWRITE fn::gql::node_from_view($view_id: any) -> option<recor
 -- helper, so GraphQL and DEFINE API cannot drift into two different answers.
 -- ---------------------------------------------------------------------------
 DEFINE FUNCTION OVERWRITE fn::gql::can_read_resource($object_node: any) -> bool {
-  LET $ctx = fn::gql::ctx();
-  IF $ctx = NONE {
+  -- Resource reads need only the authenticated user node. Avoid computing the
+  -- platform-admin closure for every row when that flag is never consulted.
+  LET $principal = fn::gql::principal();
+  IF $principal = NONE {
     RETURN false;
   };
   LET $node = fn::gql::as_record($object_node);
   IF $node = NONE {
     RETURN false;
   };
-  RETURN fn::resource::can_read($ctx.user_node, $node);
+  RETURN fn::resource::can_read($principal.user_node, $node);
 };
 
 DEFINE FUNCTION OVERWRITE fn::gql::can_read_node($view_id: any) -> bool {

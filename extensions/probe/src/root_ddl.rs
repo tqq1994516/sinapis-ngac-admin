@@ -2,8 +2,8 @@
 //!
 //! The guest accepts a type name plus the deterministic body rendered by
 //! fn::ddl::render_spec(). It independently parses the closed type grammar,
-//! then uses sensitive BINDINGS and host `http::post` to execute exactly one
-//! `DEFINE TYPE OVERWRITE` through a fresh root /sql request. Expected failures
+//! then uses protected BINDINGS and host `http::post` to execute exactly one
+//! `DEFINE TYPE OVERWRITE` through a fresh database-EDITOR /sql request. Expected failures
 //! are returned as `ERR ...` so the SurQL caller can persist a failed receipt.
 
 use anyhow::{anyhow, bail};
@@ -224,16 +224,21 @@ async fn apply(tx: Transaction<ReadWrite>, name: String, body: String) -> anyhow
     let endpoint: String = surrealism::binding("endpoint").await?;
     let ns: String = surrealism::binding("ns").await?;
     let db: String = surrealism::binding("db").await?;
-    let username: String = surrealism::binding("root_user").await?;
-    let password: String = surrealism::binding("root_pass").await?;
+    let username: String = surrealism::binding("ddl_user").await?;
+    let password: String = surrealism::binding("ddl_pass").await?;
     let authorization = STANDARD.encode(format!("{username}:{password}"));
 
     let mut headers = Object::new();
     headers.insert("content-type", "text/plain; charset=utf-8");
     headers.insert("accept", "application/json");
     headers.insert("authorization", format!("Basic {authorization}"));
-    headers.insert("surreal-ns", ns);
-    headers.insert("surreal-db", db);
+    // Database-user Basic Auth needs both the working database and the
+    // authentication location. The account is a DATABASE EDITOR, so USE or an
+    // authentication location outside this exact database is rejected.
+    headers.insert("surreal-ns", ns.clone());
+    headers.insert("surreal-db", db.clone());
+    headers.insert("surreal-auth-ns", ns);
+    headers.insert("surreal-auth-db", db);
 
     let response: Value = tx
         .run(
@@ -252,7 +257,7 @@ async fn apply(tx: Transaction<ReadWrite>, name: String, body: String) -> anyhow
             .chars()
             .take(800)
             .collect::<String>();
-        bail!("root /sql rejected the statement: {detail}");
+        bail!("database EDITOR /sql rejected the statement: {detail}");
     }
     Ok(statement)
 }

@@ -1,6 +1,7 @@
 -- framework/surql/30_auth_authz.surql
 -- Native RECORD access, response helpers, authentication middleware and
--- policy-management authorization helpers. No application-owned tokens or sessions.
+-- policy-management authorization helpers. Credentials and token issuance remain
+-- native; app_user stores only account login state and unexpired jti metadata.
 
 -- ---------------------------------------------------------------------------
 -- Native RECORD access for browser SDK authentication
@@ -11,6 +12,22 @@
 -- Public sample signup provisions an Acme member user node and assignment;
 -- replace it with an invitation/admin provisioning flow in production.
 -- ---------------------------------------------------------------------------
+-- SIGNIN runs only for a fresh password login. It reactivates the account without
+-- clearing revoked jtis, so tokens revoked by an earlier logout stay revoked.
+-- ---------------------------------------------------------------------------
+DEFINE FUNCTION OVERWRITE fn::auth::signin($username: string, $password: string) {
+  LET $user = SELECT * FROM ONLY app_user
+    WHERE username = string::trim($username)
+      AND active = true
+      AND crypto::argon2::compare(password_hash, $password)
+    LIMIT 1;
+  IF $user = NONE {
+    RETURN NONE;
+  };
+  UPDATE $user.id SET login_state = "online", last_login_at = time::now();
+  RETURN SELECT * FROM app_user WHERE id = $user.id;
+};
+
 DEFINE ACCESS OVERWRITE app_user ON DATABASE TYPE RECORD
   SIGNUP {
     LET $clean_username = string::trim($username);
@@ -23,6 +40,8 @@ DEFINE ACCESS OVERWRITE app_user ON DATABASE TYPE RECORD
       name = IF $display_name = "" THEN $clean_username ELSE $display_name END,
       password_hash = crypto::argon2::generate($password),
       active = true,
+      login_state = "online",
+      last_login_at = time::now(),
       tenant = tenant:acme,
       group = group:nova,
       node = NONE;
@@ -37,20 +56,29 @@ DEFINE ACCESS OVERWRITE app_user ON DATABASE TYPE RECORD
       reason = "native signup default membership";
     RETURN $user;
   }
-  SIGNIN (
-    SELECT * FROM app_user
-      WHERE username = string::trim($username)
-        AND active = true
-        AND crypto::argon2::compare(password_hash, $password)
-  )
-  -- Resolve the authenticated record and require an active account.
+  SIGNIN (fn::auth::signin($username, $password))
   WITH REFRESH
   DURATION FOR GRANT 30d, FOR TOKEN 15m, FOR SESSION 30d
-  AUTHENTICATE (
-    SELECT * FROM app_user
-      WHERE id = $auth
-        AND active = true
-  );
+  -- AUTHENTICATE runs for signin, refresh and normal bearer authentication. A
+  -- previously unseen jti therefore identifies signin/refresh token issuance;
+  -- subsequent requests with the same jti do not touch last_login_at.
+  AUTHENTICATE {
+    LET $user = SELECT * FROM ONLY $auth;
+    IF $user = NONE OR $user.active != true OR $user.login_state != "online" {
+      THROW "account_logged_out";
+    };
+    LET $tokens = array::filter($user.auth_tokens ?? [], |$t| $t.exp > time::unix());
+    LET $matched = array::first(array::filter($tokens, |$t| $t.jti = $token.jti));
+    IF $matched != NONE AND $matched.revoked = true {
+      THROW "access_token_revoked";
+    };
+    IF $matched = NONE {
+      UPDATE $user.id SET
+        auth_tokens = array::union($tokens, [{ jti: $token.jti, exp: $token.exp, revoked: false }]),
+        last_login_at = time::now();
+    };
+    RETURN SELECT * FROM app_user WHERE id = $user.id;
+  };
 
 -- ---------------------------------------------------------------------------
 -- Response / HTTP helpers

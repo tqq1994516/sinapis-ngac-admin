@@ -19,6 +19,10 @@ function websocketUrl() {
   return `${protocol}//${window.location.host}${httpOrigin}/rpc`;
 }
 
+function formatError(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function readStoredTokens(): Tokens | null {
   try {
     const value = sessionStorage.getItem(STORAGE_KEY);
@@ -119,23 +123,57 @@ export async function renewSession() {
 /**
  * The only logout method exposed to the UI.
  *
- * revoke() invalidates the refresh grant on the server. invalidate() then
- * clears the current SDK connection immediately. As documented by SurrealDB,
- * an already issued JWT remains self-contained until its own expiry unless a
- * server-side AUTHENTICATE + jti state check is added.
+ * The database endpoint marks this account offline and revokes all known
+ * unexpired access-token jtis. The SDK then revokes the current refresh grant
+ * and clears its connection. Logout therefore covers every active device for
+ * this account, not just the current browser tab.
  */
 export async function logout() {
-  const tokens = currentTokens;
-  let revokeError: unknown = null;
+  let tokens = currentTokens;
+  let databaseLoggedOut = false;
+  const warnings: string[] = [];
+
+  const requestDatabaseLogout = async (accessToken: string) => {
+    const response = await fetch(`${surrealConfig.apiBase}/auth/logout`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!response.ok) {
+      const detail = (await response.text()).slice(0, 300);
+      throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+    }
+  };
 
   try {
-    if (tokens?.refresh) {
-      // Pass the captured pair: revoke publishes an auth event without the
-      // refresh token, so reading currentTokens afterwards would be too late.
-      await db.revoke(tokens);
+    if (tokens?.access) {
+      try {
+        await requestDatabaseLogout(tokens.access);
+      } catch (error) {
+        // An access token can expire while the tab is open. Rotate once and
+        // retry so server-side logout does not depend on that token's lifetime.
+        if (tokens.refresh && error instanceof Error && error.message.startsWith("HTTP 401")) {
+          tokens = await renewSession();
+          await requestDatabaseLogout(tokens.access);
+        } else {
+          throw error;
+        }
+      }
+      databaseLoggedOut = true;
     }
   } catch (error) {
-    revokeError = error;
+    warnings.push(`数据库登出失败：${formatError(error)}`);
+  }
+
+  let refreshRevoked = false;
+  try {
+    if (tokens?.refresh) {
+      // Capture the latest pair: revoke publishes an auth event without the
+      // refresh token, so reading currentTokens afterwards would be too late.
+      await db.revoke(tokens);
+      refreshRevoked = true;
+    }
+  } catch (error) {
+    warnings.push(`Refresh grant 撤销失败：${formatError(error)}`);
   } finally {
     try {
       await db.invalidate();
@@ -146,8 +184,9 @@ export async function logout() {
   }
 
   return {
-    revoked: revokeError === null && Boolean(tokens?.refresh),
-    warning: revokeError instanceof Error ? revokeError.message : revokeError ? String(revokeError) : null,
+    loggedOut: databaseLoggedOut,
+    revoked: refreshRevoked,
+    warning: warnings.length ? warnings.join(" | ") : null,
   };
 }
 

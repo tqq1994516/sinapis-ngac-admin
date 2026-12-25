@@ -150,7 +150,9 @@ curl -sS "$BASE/auth/me" \
   -H "Authorization: Bearer $ACCESS" | python -m json.tool
 ```
 
-原生 `/signin` 响应包含 `code`、`details` 和 `token`；本项目的 `WITH REFRESH` 配置使 `token` 为 `{access, refresh}` 对象。这里仅取 `token.access` 用于 curl 业务接口演示；完整 token 对、自动续期、`revoke()` 与 `invalidate()` 请使用 `frontend/` 中的 JS SDK。
+原生 `/signin` 响应包含 `code`、`details` 和 `token`；本项目的 `WITH REFRESH` 配置使 `token` 为 `{access, refresh}` 对象。这里仅取 `token.access` 用于 curl 业务接口演示。登录成功后 `app_user.login_state = online`，并更新 `last_login_at`；原生 refresh 也会登记新 jti 并更新时间，普通业务请求不会重复更新时间。
+
+完整 token 对和自动续期请使用 `frontend/` 中的 JS SDK。封装登出先调用 `POST /auth/logout`，把账号置为 offline 并撤销全部未过期 access jti，再执行原生 `revoke()` 与 `invalidate()`；这是账号级全设备即时登出。
 
 ### 5.2 NGAC 决策与审计
 
@@ -757,11 +759,11 @@ python scripts/validate_changes.py
 
 > 必须启用 versioned SurrealKV 才能运行历史校验。启动 URI 的 `retention=90d` 默认保留 90 天历史版本，由 compaction 回收过期快照，不是精确到秒的表 TTL，也不会删除普通 `change_event` 行。内存引擎可运行普通鉴权、标签和 CRUD，但无法提供本项目使用的 `SELECT ... VERSION` 能力。
 
-数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、38 条 API、`search_text` 投影与 BM25 索引，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record / range<min,max>` 标量边界和原生类型请求队列一致性。
+数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、39 条 API、原生存储型 `search_text VALUE` 与 BM25 索引，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record / range<min,max>` 标量边界和原生类型请求队列一致性。
 
 ### 7.2 端到端测试覆盖（`scripts/e2e_test.py`）
 
-- 认证：原生 `/signin`、Bearer `$auth` 上下文和无效凭据拒绝；`WITH REFRESH` 续期与封装登出由 `frontend/scripts/sdk-smoke.mjs` 验证。
+- 认证：原生 `/signin`、Bearer `$auth` 上下文和无效凭据拒绝；`WITH REFRESH` 续期、登录时间更新、jti 元数据保护、账号级 access 即时失效、refresh 防重放和重新登录不复活旧 token 由 `frontend/scripts/sdk-smoke.mjs` 验证。
 - NGAC 决策：23 组 allow/deny 场景（成员、财务、禁止、有限期禁止、过期授权、缺失 PC、租户隔离、集团共享、集团管理员只读跨租户、平台超管跨租户）。
 - 审计：`explain` 缺失 PC 阻塞点、活跃禁止边、有限期禁止 `until`、过期关联证据、允许决策无阻塞点、解释接口的管理权限。
 - 图：租户图、集团作用域图、超管全量图、普通用户 403、跨租户管理员 403、不存在租户 404。

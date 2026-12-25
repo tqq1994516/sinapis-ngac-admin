@@ -35,7 +35,16 @@ async function api(path, { method = "GET", body, token } = {}) {
 }
 
 async function encapsulatedLogout() {
-  const tokens = latestTokens;
+  // One logical logout: database account/jti revocation, native refresh-grant
+  // revocation, then local connection invalidation.
+  const tokens = { ...latestTokens };
+  await api("/auth/logout", { method: "POST", token: tokens.access });
+  const response = await fetch(`${API}/auth/me`, {
+    headers: { Authorization: `Bearer ${tokens.access}` },
+  });
+  await response.text();
+  assert.equal(response.status, 401, "issued access JWT is rejected immediately after logout");
+  console.log("PASS issued access token is rejected immediately after logout");
   try {
     if (tokens?.refresh) await db.revoke(tokens);
   } finally {
@@ -59,7 +68,19 @@ try {
   assert.equal(me.data.user.username, username);
   assert.equal(me.data.context.username, username);
   assert.equal("session" in me.data, false);
-  console.log("PASS Custom API reads $auth without an application session table");
+  assert.equal(me.data.user.login_state, "online");
+  assert.ok(me.data.user.last_login_at, "signup records the initial login time");
+  assert.equal("auth_tokens" in me.data.user, false, "token metadata is never exposed by /auth/me");
+  console.log("PASS Custom API exposes login state without token metadata");
+
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  await db.authenticate(latestTokens);
+  const refreshedMe = await api("/auth/me");
+  assert.ok(
+    Date.parse(refreshedMe.data.user.last_login_at) > Date.parse(me.data.user.last_login_at),
+    "native refresh updates last_login_at",
+  );
+  console.log("PASS native refresh rotates the pair and updates last_login_at");
 
   const decision = await api("/ngac/check", {
     method: "POST",
@@ -94,6 +115,22 @@ try {
   } finally {
     await replay.close();
   }
+
+  // A later password login reactivates the account, but must not resurrect the
+  // access JWT revoked by the previous logout.
+  await db.signin({
+    namespace: NS,
+    database: DB,
+    access: ACCESS,
+    variables: { username, password: "Password#123" },
+  });
+  const oldAccessAfterRelogin = await fetch(`${API}/auth/me`, {
+    headers: { Authorization: `Bearer ${revokedPair.access}` },
+  });
+  await oldAccessAfterRelogin.text();
+  assert.equal(oldAccessAfterRelogin.status, 401);
+  console.log("PASS a new login does not resurrect a previously revoked access token");
+  await encapsulatedLogout();
 
   // Signing in after invalidate must work without recreating the SDK object.
   await db.signin({

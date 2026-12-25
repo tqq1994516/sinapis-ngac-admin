@@ -126,6 +126,8 @@ export interface MeResponse {
     username: string;
     name: string;
     active: boolean;
+    login_state?: "online" | "offline";
+    last_login_at?: string | null;
     tenant?: string | null;
     group?: string | null;
     node: string;

@@ -68,15 +68,14 @@ DEFINE INDEX IF NOT EXISTS resource_oa ON resource FIELDS oa;
 -- Full-text search over business content (BM25).
 --   4.0.0 accepts only single-column FULLTEXT indexes ("Expected one column,
 --   found 2"), so title and content are projected into one derived column and
---   indexed once. search_text is written by the resource service functions and
---   asserted by scripts/validate_data.py, which keeps the index drift-free
---   without an extra event (an event UPDATE would add a second timeline row per
---   edit, because resource_change_event fires on every UPDATE).
+--   indexed once. A stored VALUE expression keeps it synchronized in the same
+--   resource write for both the Custom API and seed/admin SQL. Unlike a second
+--   EVENT UPDATE, this adds no extra change-feed or version-history entry.
 --   The `class` tokenizer keeps a CJK run as one token, so CJK substrings only
 --   match through the bigram filter; ngram(2,2) is the cheapest setting that
 --   makes 财务 match 财务手册 while keeping latin recall.
 -- ---------------------------------------------------------------------------
-DEFINE FIELD IF NOT EXISTS search_text ON resource TYPE string DEFAULT "";
+DEFINE FIELD OVERWRITE search_text ON resource TYPE string VALUE title + ' ' + content;
 DEFINE ANALYZER IF NOT EXISTS ngac_text
   TOKENIZERS class, camel
   FILTERS lowercase, ngram(2, 2);
@@ -92,6 +91,12 @@ DEFINE FIELD IF NOT EXISTS username ON app_user TYPE string
 DEFINE FIELD IF NOT EXISTS name ON app_user TYPE string DEFAULT "";
 DEFINE FIELD IF NOT EXISTS password_hash ON app_user TYPE string;
 DEFINE FIELD IF NOT EXISTS active ON app_user TYPE bool DEFAULT true;
+-- Account-level login state plus native access-token metadata. Only jti/exp/revoked
+-- are stored; raw access/refresh tokens never enter the database. The journal is
+-- pruned to unexpired entries whenever a new token is issued or logout runs.
+DEFINE FIELD IF NOT EXISTS login_state ON app_user TYPE "online" | "offline" DEFAULT "offline";
+DEFINE FIELD IF NOT EXISTS last_login_at ON app_user TYPE option<datetime> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS auth_tokens ON app_user TYPE array<object> FLEXIBLE DEFAULT [];
 DEFINE FIELD IF NOT EXISTS tenant ON app_user TYPE option<record<tenant>>;
 DEFINE FIELD IF NOT EXISTS group ON app_user TYPE option<record<group>>;
 DEFINE FIELD OVERWRITE node ON app_user TYPE option<record<node>> REFERENCE DEFAULT NONE;

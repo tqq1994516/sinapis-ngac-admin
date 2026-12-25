@@ -1354,7 +1354,7 @@ def main() -> int:
         as_root=True,
     )[0].get("result") or ""
     check(str(injection).startswith("ERR ") and "unsafe type body" in injection,
-          "WASM rejects a second statement before the root HTTP request", injection)
+          "WASM rejects a second statement before the database EDITOR HTTP request", injection)
     type_keys = raw_sql("RETURN object::keys((INFO FOR DB).types);", as_root=True)[0].get("result") or []
     check("t_e2e_injection" not in type_keys, "injected type was not created", type_keys)
 

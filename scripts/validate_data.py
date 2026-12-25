@@ -191,11 +191,11 @@ def main() -> int:
           and all(r in SUPPORTED_TAG_PRIMITIVES or r.startswith("record<") for r in primitive_refs),
           "tag definitions use named types or only supported tag primitives", primitive_refs)
     apis = db_info.get("apis", {})
-    check(len(apis) == 38 and {
-        "/auth/routes", "/admin/routes", "/admin/scopes", "/admin/fields",
+    check(len(apis) == 39 and {
+        "/auth/logout", "/auth/routes", "/admin/routes", "/admin/scopes", "/admin/fields",
         "/tags/types/:id", "/tags/types/:id/deprecate", "/tags/types/:id/migrate",
     } <= set(apis),
-          "all 38 Custom API routes including tag lifecycle endpoints are registered",
+          "all 39 Custom API routes including account logout and tag lifecycle endpoints are registered",
           sorted(apis))
     check(all("fn::route::allow(" in str(definition) for definition in apis.values()),
           "every Custom API route is gated by a fn::route::allow() permission hook",
@@ -207,6 +207,9 @@ def main() -> int:
           "resource declares CHANGEFEED with before-images for ops forensics", resource_definition)
     analyzers = db_info.get("analyzers", {})
     indexes = sql("RETURN (INFO FOR TABLE resource).indexes;")[0] or {}
+    resource_fields = sql("RETURN (INFO FOR TABLE resource).fields;")[0] or {}
+    check("VALUE title + ' ' + content" in str(resource_fields.get("search_text", "")),
+          "search_text is maintained by a native stored VALUE expression", resource_fields.get("search_text"))
     check("ngac_text" in analyzers and "resource_search_ft" in indexes,
           "the BM25 analyzer and the search_text index are registered",
           {"analyzers": sorted(analyzers), "indexes": sorted(indexes)})

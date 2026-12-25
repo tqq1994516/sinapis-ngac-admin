@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import secrets
 import tarfile
 import urllib.error
 import urllib.parse
@@ -77,6 +78,25 @@ with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
     digest = "sha256:" + hashlib.sha256(manifest.read()).hexdigest()
 
 q = json.dumps
+ddl_user = "ngac_ddl_editor"
+ddl_password = secrets.token_urlsafe(48)
+
+# Rotate a database-scoped EDITOR on every installation. It can maintain schema
+# in this database but cannot manage users, IAM, other databases or root resources.
+# The password lives only in a PERMISSIONS NONE record; BINDINGS store SELECT
+# expressions rather than literals, so INFO FOR DB never expands the secret.
+security_setup = f"""
+DEFINE TABLE IF NOT EXISTS extension_secret TYPE ANY SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD IF NOT EXISTS username ON extension_secret TYPE string;
+DEFINE FIELD IF NOT EXISTS password ON extension_secret TYPE string;
+DEFINE USER OVERWRITE {ddl_user} ON DATABASE PASSWORD {q(ddl_password)} ROLES EDITOR
+  DURATION FOR TOKEN 5m, FOR SESSION 15m;
+UPSERT extension_secret:ngac_ddl SET username = {q(ddl_user)}, password = {q(ddl_password)};
+"""
+security_errors = [str(r.get("result")) for r in sql(security_setup) if r.get("status") != "OK"]
+if security_errors:
+    raise SystemExit("database-scoped DDL identity setup failed: " + "; ".join(security_errors))
+
 definition = f"""
 REMOVE EXTENSION IF EXISTS ext::ngac_ddl;
 REMOVE BUCKET IF EXISTS ngac_modules;
@@ -85,11 +105,12 @@ DEFINE EXTENSION ext::ngac_ddl FROM f"ngac_modules:/{ARCHIVE.name}" DIGEST "{dig
   UNSIGNED
   BINDINGS {{
     endpoint: {q(URL)}, ns: {q(args.ns)}, db: {q(args.db)},
-    root_user: {q(args.user)}, root_pass: {q(args.password)}
+    ddl_user: (SELECT VALUE username FROM ONLY extension_secret:ngac_ddl),
+    ddl_pass: (SELECT VALUE password FROM ONLY extension_secret:ngac_ddl)
   }}
   CAPABILITIES {{
-    queries: true, write: true,
-    functions: ["http::post"], net: [{q(TARGET)}]
+    write: true, functions: ["http::post"], net: [{q(TARGET)}],
+    memory: 16777216, timeout: 10s
   }};
 RETURN ext::ngac_ddl::add(40, 2);
 """
@@ -98,6 +119,10 @@ errors = [str(r.get("result")) for r in responses if r.get("status") != "OK"]
 if errors or not responses or responses[-1].get("result") != 42:
     raise SystemExit("extension installation failed: " + "; ".join(errors or [str(responses)]))
 
+info_text = json.dumps(sql("INFO FOR DB;"), ensure_ascii=False)
+if ddl_password in info_text:
+    raise SystemExit("extension definition unexpectedly exposed the generated DDL password")
+
 print(f"installed ext::ngac_ddl from {ARCHIVE}")
 print(f"digest: {digest}")
-print(f"root proxy target: {TARGET}; database: {args.ns}/{args.db}")
+print(f"database EDITOR proxy target: {TARGET}; database: {args.ns}/{args.db}")

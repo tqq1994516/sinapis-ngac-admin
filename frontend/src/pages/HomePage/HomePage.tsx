@@ -227,8 +227,10 @@ export default function HomePage() {
     setLastResponse(null);
     setNotice(
       result.warning
-        ? `当前连接已登出；refresh 撤销失败：${result.warning}`
-        : "已封装完成 refresh revoke + 当前连接 invalidate",
+        ? `当前连接已清理，但服务端登出未全部完成：${result.warning}`
+        : result.loggedOut
+          ? "账号级数据库登出完成，当前连接已清理"
+          : "当前连接已清理",
     );
     setAuthBusy(false);
   }

@@ -88,7 +88,7 @@ jobs:
       - name: Install the mandatory Surrealism DDL executor
         run: python scripts/install_extension.py
 
-      - name: Verify ABI 5, caller isolation, explicit root proxy and injection rejection
+      - name: Verify ABI 5, database EDITOR isolation and injection rejection
         run: |
           set -euo pipefail
           export SURREAL_BUCKET_FOLDER_ALLOWLIST="$GITHUB_WORKSPACE/extensions/probe/dist"

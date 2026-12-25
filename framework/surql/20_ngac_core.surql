@@ -14,20 +14,19 @@
 -- All closures are breadth-first with a visited set and a hard depth bound. They do NOT
 -- enumerate paths (no `.{..}`), so DAG fan-out cannot cause exponential path explosion.
 
--- Database-wide constants. One definition, read by functions and by validation code,
--- so the op vocabulary and the nesting bound cannot drift between files.
 DEFINE PARAM OVERWRITE $ngac_ops VALUE ["read", "write", "delete", "manage"];
 DEFINE PARAM OVERWRITE $max_nesting_depth VALUE 16;
 
-DEFINE FUNCTION OVERWRITE fn::ngac::up_rec($frontier: array, $visited: array, $depth: int, $max_depth: int) -> array {
+-- One decision/audit timestamp is passed through every recursive level. This avoids
+-- boundary drift between layers and repeatedly evaluating time::now() per frontier row.
+DEFINE FUNCTION OVERWRITE fn::ngac::up_rec(
+  $frontier: array, $visited: array, $depth: int, $max_depth: int, $now: datetime
+) -> array {
   IF $depth >= $max_depth OR array::len($frontier) = 0 {
     RETURN $visited;
   };
-  -- Graph idioms consume INLINE EDGES caches; indexed adjacency remains the
-  -- automatic fallback beyond bucket capacity. Classic ASSIGN keeps its finite
-  -- validity predicate, while lightweight GOVERN is always active.
   LET $assigned = array::flatten(
-    SELECT VALUE ->(assign WHERE until = NONE OR until > time::now())->node
+    SELECT VALUE ->(assign WHERE until = NONE OR until > $now)->node
     FROM node WHERE id IN $frontier
   );
   LET $governed = array::flatten(
@@ -38,12 +37,16 @@ DEFINE FUNCTION OVERWRITE fn::ngac::up_rec($frontier: array, $visited: array, $d
   IF array::len($fresh) = 0 {
     RETURN $visited;
   };
-  RETURN fn::ngac::up_rec($fresh, array::concat($visited, $fresh), $depth + 1, $max_depth);
+  RETURN fn::ngac::up_rec($fresh, array::concat($visited, $fresh), $depth + 1, $max_depth, $now);
 };
 
--- Returns visited nodes INCLUDING $start, following active assign edges upward.
+DEFINE FUNCTION OVERWRITE fn::ngac::up_at($start: record, $max_depth: int, $now: datetime) -> array {
+  RETURN fn::ngac::up_rec([$start], [$start], 0, $max_depth, $now);
+};
+
+-- Returns visited nodes INCLUDING $start, following active assign/govern edges upward.
 DEFINE FUNCTION OVERWRITE fn::ngac::up($start: record, $max_depth: int) -> array {
-  RETURN fn::ngac::up_rec([$start], [$start], 0, $max_depth);
+  RETURN fn::ngac::up_at($start, $max_depth, time::now());
 };
 
 -- PCs reachable from a node (including the node itself if it is a PC).
@@ -55,17 +58,22 @@ DEFINE FUNCTION OVERWRITE fn::ngac::pcs_of($start: record) -> array {
   RETURN SELECT VALUE id FROM node WHERE id IN $closure AND kind = "pc";
 };
 
--- Union of PCs reachable from the OA head of each association.
-DEFINE FUNCTION OVERWRITE fn::ngac::covered_pcs($assocs: array) -> array {
+-- Union of PCs reachable from all OA heads. A single multi-source BFS replaces
+-- one recursive closure per ASSOC; shared visited nodes are visited at their
+-- shortest depth, preserving the union while avoiding duplicate DAG walks.
+DEFINE FUNCTION OVERWRITE fn::ngac::covered_pcs_at($assocs: array, $now: datetime) -> array {
   IF array::len($assocs) = 0 {
     RETURN [];
   };
-  LET $head = $assocs[0];
-  LET $rest = $assocs[1..];
-  RETURN array::union(fn::ngac::pcs_of($head.out), fn::ngac::covered_pcs($rest));
+  LET $heads = array::distinct(array::map($assocs, |$a| $a.out));
+  LET $closure = fn::ngac::up_rec($heads, $heads, 0, 32, $now);
+  RETURN SELECT VALUE id FROM node WHERE id IN $closure AND kind = "pc";
 };
 
--- True when $attribute is reachable from $user_node via active assign edges.
+DEFINE FUNCTION OVERWRITE fn::ngac::covered_pcs($assocs: array) -> array {
+  RETURN fn::ngac::covered_pcs_at($assocs, time::now());
+};
+
 DEFINE FUNCTION OVERWRITE fn::ngac::is_member($user_node: record, $attribute: record) -> bool {
   IF !record::exists($user_node) OR !record::exists($attribute) {
     RETURN false;
@@ -73,129 +81,95 @@ DEFINE FUNCTION OVERWRITE fn::ngac::is_member($user_node: record, $attribute: re
   RETURN $attribute IN fn::ngac::up($user_node, 32);
 };
 
--- Compact decision result used by CRUD handlers and list filters.
--- reason codes:
---   allowed | no_user_node | no_object_node | no_user_attribute | no_object_attribute
---   object_not_governed | prohibition | no_association | pc_not_covered
+-- Compact decision used by CRUD, route policy, lists and GraphQL. Full closures,
+-- expired evidence and blocking-point objects are computed only by explain().
 DEFINE FUNCTION OVERWRITE fn::ngac::check($user_node: record, $object_node: record, $op: string) -> object {
   LET $now = time::now();
   IF !record::exists($user_node) {
     RETURN {
       allowed: false, reason: "no_user_node", op: $op,
-      user_node: $user_node, object_node: $object_node,
-      user_closure: [], user_attributes: [], user_pcs: [],
-      object_closure: [], object_attributes: [], required_pcs: [],
-      covered_pcs: [], blocking: []
+      user_node: $user_node, object_node: $object_node, evaluated_at: $now
     };
   };
   IF !record::exists($object_node) {
     RETURN {
       allowed: false, reason: "no_object_node", op: $op,
-      user_node: $user_node, object_node: $object_node,
-      user_closure: [], user_attributes: [], user_pcs: [],
-      object_closure: [], object_attributes: [], required_pcs: [],
-      covered_pcs: [], blocking: []
+      user_node: $user_node, object_node: $object_node, evaluated_at: $now
     };
   };
 
-  LET $u_closure = fn::ngac::up($user_node, 32);
-  LET $o_closure = fn::ngac::up($object_node, 32);
+  LET $u_closure = fn::ngac::up_at($user_node, 32, $now);
+  LET $o_closure = fn::ngac::up_at($object_node, 32, $now);
   LET $user_uas = SELECT VALUE id FROM node WHERE id IN $u_closure AND kind = "ua";
-  LET $user_pcs = SELECT VALUE id FROM node WHERE id IN $u_closure AND kind = "pc";
   LET $object_oas = SELECT VALUE id FROM node WHERE id IN $o_closure AND (kind = "oa" OR kind = "object");
   LET $required = SELECT VALUE id FROM node WHERE id IN $o_closure AND kind = "pc";
 
   IF array::len($user_uas) = 0 {
     RETURN {
       allowed: false, reason: "no_user_attribute", op: $op,
-      user_node: $user_node, object_node: $object_node,
-      user_closure: $u_closure, user_attributes: $user_uas, user_pcs: $user_pcs,
-      object_closure: $o_closure, object_attributes: $object_oas, required_pcs: $required,
-      covered_pcs: [], blocking: []
+      user_node: $user_node, object_node: $object_node, evaluated_at: $now
     };
   };
   IF array::len($object_oas) = 0 {
     RETURN {
       allowed: false, reason: "no_object_attribute", op: $op,
-      user_node: $user_node, object_node: $object_node,
-      user_closure: $u_closure, user_attributes: $user_uas, user_pcs: $user_pcs,
-      object_closure: $o_closure, object_attributes: $object_oas, required_pcs: $required,
-      covered_pcs: [], blocking: []
+      user_node: $user_node, object_node: $object_node, evaluated_at: $now
     };
   };
   IF array::len($required) = 0 {
     RETURN {
       allowed: false, reason: "object_not_governed", op: $op,
-      user_node: $user_node, object_node: $object_node,
-      user_closure: $u_closure, user_attributes: $user_uas, user_pcs: $user_pcs,
-      object_closure: $o_closure, object_attributes: $object_oas, required_pcs: [],
-      covered_pcs: [], blocking: []
+      user_node: $user_node, object_node: $object_node, evaluated_at: $now
     };
   };
 
   -- Deny first: any active prohibition matching user closure, object closure and op blocks.
-  LET $prohib = SELECT * FROM prohibit
+  LET $prohib = SELECT VALUE id FROM prohibit
     WHERE in IN $u_closure AND out IN $o_closure AND $op IN ops
       AND (until = NONE OR until > $now);
   IF array::len($prohib) > 0 {
-    LET $prohib_blocking = array::map($prohib, |$p| {
-      type: "prohibition", id: $p.id, ops: $p.ops, until: $p.until, reason: $p.reason
-    });
     RETURN {
       allowed: false, reason: "prohibition", op: $op,
-      user_node: $user_node, object_node: $object_node,
-      user_closure: $u_closure, user_attributes: $user_uas, user_pcs: $user_pcs,
-      object_closure: $o_closure, object_attributes: $object_oas, required_pcs: $required,
-      covered_pcs: [], blocking: $prohib_blocking
+      user_node: $user_node, object_node: $object_node, evaluated_at: $now
     };
   };
 
-  -- Active allow associations whose UA tail is in user closure and OA head is in object closure.
-  LET $assoc_active = SELECT * FROM assoc
+  LET $assoc_active = SELECT id, in, out, ops, until FROM assoc
     WHERE in IN $u_closure AND out IN $o_closure AND $op IN ops
       AND (until = NONE OR until > $now);
   IF array::len($assoc_active) = 0 {
     RETURN {
       allowed: false, reason: "no_association", op: $op,
-      user_node: $user_node, object_node: $object_node,
-      user_closure: $u_closure, user_attributes: $user_uas, user_pcs: $user_pcs,
-      object_closure: $o_closure, object_attributes: $object_oas, required_pcs: $required,
-      covered_pcs: [], blocking: []
+      user_node: $user_node, object_node: $object_node, evaluated_at: $now
     };
   };
 
-  LET $covered = fn::ngac::covered_pcs($assoc_active);
+  LET $covered = fn::ngac::covered_pcs_at($assoc_active, $now);
   LET $missing = array::complement($required, $covered);
   IF array::len($missing) = 0 {
     RETURN {
       allowed: true, reason: "allowed", op: $op,
-      user_node: $user_node, object_node: $object_node,
-      user_closure: $u_closure, user_attributes: $user_uas, user_pcs: $user_pcs,
-      object_closure: $o_closure, object_attributes: $object_oas, required_pcs: $required,
-      covered_pcs: $covered, blocking: []
+      user_node: $user_node, object_node: $object_node, evaluated_at: $now
     };
   };
-
-  LET $pc_blocking = array::map($missing, |$pc| {
-    type: "policy_class_not_covered", pc: $pc,
-    reason: "Required PC is not covered by active associations for this operation"
-  });
   RETURN {
     allowed: false, reason: "pc_not_covered", op: $op,
-    user_node: $user_node, object_node: $object_node,
-    user_closure: $u_closure, user_attributes: $user_uas, user_pcs: $user_pcs,
-    object_closure: $o_closure, object_attributes: $object_oas, required_pcs: $required,
-    covered_pcs: $covered, blocking: $pc_blocking
+    user_node: $user_node, object_node: $object_node, evaluated_at: $now
   };
 };
 
 -- Audit-grade explanation: full active/expired evidence and a list of blocking points.
+-- This deliberately owns the detailed projection so normal authorization stays compact.
 DEFINE FUNCTION OVERWRITE fn::ngac::explain($user_node: record, $object_node: record, $op: string) -> object {
   LET $res = fn::ngac::check($user_node, $object_node, $op);
-  LET $now = time::now();
-  LET $u_closure = $res.user_closure;
-  LET $o_closure = $res.object_closure;
+  LET $now = $res.evaluated_at;
+  LET $u_closure = IF $res.reason = "no_user_node" { [] } ELSE { fn::ngac::up_at($user_node, 32, $now) };
+  LET $o_closure = IF $res.reason = "no_object_node" { [] } ELSE { fn::ngac::up_at($object_node, 32, $now) };
   LET $has_both = array::len($u_closure) > 0 AND array::len($o_closure) > 0;
+  LET $user_uas = SELECT VALUE id FROM node WHERE id IN $u_closure AND kind = "ua";
+  LET $user_pcs = SELECT VALUE id FROM node WHERE id IN $u_closure AND kind = "pc";
+  LET $object_oas = SELECT VALUE id FROM node WHERE id IN $o_closure AND (kind = "oa" OR kind = "object");
+  LET $required = SELECT VALUE id FROM node WHERE id IN $o_closure AND kind = "pc";
 
   LET $prohib_all = IF $has_both {
     SELECT * FROM prohibit WHERE in IN $u_closure AND out IN $o_closure AND $op IN ops
@@ -212,8 +186,13 @@ DEFINE FUNCTION OVERWRITE fn::ngac::explain($user_node: record, $object_node: re
     covered_pcs: fn::ngac::pcs_of($a.out)
   });
 
+  LET $covered = IF $res.reason IN ["allowed", "pc_not_covered"] {
+    fn::ngac::covered_pcs_at($assoc_active, $now)
+  } ELSE {
+    []
+  };
   LET $missing = IF $res.reason = "pc_not_covered" {
-    array::complement($res.required_pcs, $res.covered_pcs)
+    array::complement($required, $covered)
   } ELSE {
     []
   };
@@ -249,14 +228,14 @@ DEFINE FUNCTION OVERWRITE fn::ngac::explain($user_node: record, $object_node: re
     user: {
       node: $user_node,
       closure: $u_closure,
-      user_attributes: $res.user_attributes,
-      policy_classes: $res.user_pcs
+      user_attributes: $user_uas,
+      policy_classes: $user_pcs
     },
     object: {
       node: $object_node,
       closure: $o_closure,
-      object_attributes: $res.object_attributes,
-      required_pcs: $res.required_pcs
+      object_attributes: $object_oas,
+      required_pcs: $required
     },
     prohibition: {
       active: $prohib_active,
@@ -268,7 +247,7 @@ DEFINE FUNCTION OVERWRITE fn::ngac::explain($user_node: record, $object_node: re
       expired: $assoc_expired,
       all_matches: $assoc_all
     },
-    covered_pcs: $res.covered_pcs,
+    covered_pcs: $covered,
     missing_pcs: $missing,
     blocking_points: $blocking_points
   };

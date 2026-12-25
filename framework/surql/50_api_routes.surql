@@ -48,6 +48,16 @@ DEFINE API OVERWRITE '/auth/me'
       fn::api::auth_me($request)
     };
 
+DEFINE API OVERWRITE '/auth/logout'
+  FOR any
+  PERMISSIONS FULL
+  FOR post
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS WHERE fn::route::allow('api:post:/auth/logout')
+    THEN {
+      fn::api::auth_logout($request)
+    };
+
 -- ---------------------------------------------------------------------------
 -- NGAC decision, audit and graph inspection
 -- ---------------------------------------------------------------------------
@@ -448,7 +458,7 @@ DEFINE API OVERWRITE '/admin/users'
 -- Administration (native type / DEFINE TYPE request queue)
 -- Filing is open to platform, tenant and group administrators; only the platform
 -- administrator may approve. Requests carry a structured spec. Approval
--- synchronously calls the mandatory ext::ngac_ddl WASM root proxy and writes an
+-- synchronously calls the mandatory ext::ngac_ddl database EDITOR proxy and writes an
 -- applied/failed receipt.
 -- ---------------------------------------------------------------------------
 DEFINE API OVERWRITE '/admin/types/requests'

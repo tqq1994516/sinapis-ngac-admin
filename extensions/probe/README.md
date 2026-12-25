@@ -1,107 +1,73 @@
-# Surrealism 扩展：唯一运行时 DDL 执行器
+# `ext::ngac_ddl`：数据库级受限 DDL 扩展
 
-本目录包含主框架必需的 Surrealism/WASM 归档。主实例将它定义为 `ext::ngac_ddl`，由 `fn::ddl::apply_one()` 调用 `apply_type(name, body)`。**运行时 `DEFINE TYPE` 通过这条显式 root 代理同步执行。**
+这是运行时 `DEFINE TYPE` 的唯一执行器。它只向 SurQL 暴露两个函数：
 
-## 权限模型与调用链
+```surql
+RETURN ext::ngac_ddl::add(1, 2);
+-- 安装阶段健康检查：3
 
-| 链路 | 4.0.0 实测结果 |
-| --- | --- |
-| 纯计算 | `add(2,3) = 5`，`hello("ngac") = "hello, ngac"` |
-| 调用者事务 `sql(...)` | root 可以执行 DDL；RECORD 得到 `IAM error`。`Host::sql()` 继承调用者身份，不会自动提权 |
-| 显式 root 代理 `apply_type(...)` | WASM 从 ABI 5 `BINDINGS` 读取 endpoint、NS/DB 和 root 凭据，经宿主 `http::post` 请求同一实例 `/sql`，同步执行一条受限 `DEFINE TYPE OVERWRITE` |
-| 注入拦截 | 第二条语句、非法名称、坏泛型、坏 object 或未知类型在 WASM 内返回 `ERR`，不会发出 root HTTP 请求 |
-
-主框架的实际链路是：
-
-```text
-管理员提交结构化 spec
-  → 平台超管审批
-  → Custom API / fn::ddl::decide()
-  → fn::ddl::apply_one() 再次检查 platform_admin
-  → ext::ngac_ddl::apply_type(name, body)
-  → WASM 再次解析完整封闭类型文法
-  → root Basic Auth 回连本实例 /sql
-  → DEFINE TYPE OVERWRITE ...
-  → 同步写回 applied / failed 和 applied_definition
+RETURN ext::ngac_ddl::apply_type("tag_demo_status", "'draft' | 'done'");
+-- OK DEFINE TYPE OVERWRITE tag_demo_status AS 'draft' | 'done'
 ```
 
-批准接口只有在类型已落库后才返回 `applied`。失败返回 `502 ddl_extension_apply_failed`，并保留 `failed` 回执；登录、刷新 token 和普通业务请求都不会处理 DDL。
+`apply_type(name, body)` 先由 WASM 内部的递归下降解析器校验完整输入，仅接受单个类型表达式及其嵌套结构；拒绝第二条语句、尾随 token、非法空格、未知标量和坏泛型。通过后，它使用受保护的数据库级 `EDITOR` 凭据回连本实例 `/sql`，执行一条 `DEFINE TYPE OVERWRITE <name> AS <body>`。返回值统一为 `OK <statement>` 或 `ERR <reason>`，供 SurQL 同步写入 `applied/failed` 回执。
 
-## 支持的类型文法
-
-`apply_type` 不是只检查分号，而是递归下降解析并完整消费输入：
-
-- `scalar`：`string / bool / int / float / decimal / number / datetime / duration / bytes / uuid / ulid / any`
-- `enum`：`'draft' | 'live'` 形式的有序字符串字面量联合
-- `record<...>`、`array<...>`、`set<...>`、`option<...>`：支持可选长度/数值参数与嵌套
-- `union`：`|` 联合
-- `object`：`{ field: type, optional: option<type> }`
-
-名称只允许 `^(t_|g_|tag_)[a-z0-9_]{1,60}$`，并拒绝内置类型名。SurQL renderer 与 WASM parser 使用同一套封闭词汇，形成提交侧和执行侧双重校验。该函数不接受表名、字段名、完整 DDL 或任意 SurrealQL。
-
-## 文件与产物
-
-```text
-extensions/probe/
-├── Cargo.toml / Cargo.lock  # 钉死 Surrealism 与 SurrealDB 类型依赖
-├── src/lib.rs               # add / hello / sql / apply_type 导出
-├── src/root_ddl.rs          # 类型 parser、BINDINGS、root HTTP 代理与单元测试
-├── package.toml             # ABI 5、BINDINGS、函数和网络能力声明
-├── exports.toml             # 组件导出 ABI 契约
-├── build.ps1                # 编译 → 剥 init → 暂存 → 打包
-├── strip_init.py            # 删除组件层 init 导出并 validate
-├── pack_surli.py            # zstd tar + MANIFEST + digest
-└── dist/ngac_ext_probe.surli # 主框架必需、随仓库追踪的运行归档
-```
-
-当前归档 digest 为 `sha256:266de7044b56cd121c6f596b3d1028864d9a22cf48784c61f6f05a96db04fa68`。修改 Rust、ABI、导出签名或 package 后必须重新构建并使用新 digest，不能复用旧值。
+不提供任意 SQL、任意查询、字符串 DDL 透传或网络代理导出。安装脚本生成的数据库身份不能管理 IAM 用户，也不能访问其他数据库。
 
 ## 构建
 
-```powershell
-rustup target add wasm32-wasip2
-pwsh extensions/probe/build.ps1 -WasmTools C:\tools\wasm-tools.exe
-cargo test --manifest-path extensions/probe/Cargo.toml --target x86_64-pc-windows-msvc
-```
-
-目标是 `wasm32-wasip2`，不是 `wasm32-wasip1`。stock 4.0 要求预初始化组件；`build.ps1` 使用 `strip_init.py` 删除组件层对外 `init` 导出，再执行 `wasm-tools parse` 和 `validate`。最终 `.surli` 是 zstd 压缩 tar，`MANIFEST` 的 SHA-256 就是 `DEFINE EXTENSION ... DIGEST` 的值。
-
-## 主实例安装
-
-服务必须启用 Surrealism、file bucket 目录白名单和本实例 loopback 网络：
+要求 Rust、Cargo、`wasm32-wasip2` target、wasm-tools 与 Python `zstandard==0.23.0`。
 
 ```powershell
-$env:SURREAL_BUCKET_FOLDER_ALLOWLIST = "$PWD\extensions\probe\dist"
-surreal start "surrealkv://ngac-data?versioned=true&retention=90d" `
-  --bind 127.0.0.1:18000 --user root --pass root --log warn `
-  --deny-arbitrary-query record,guest `
-  --allow-experimental surrealism --allow-net 127.0.0.1:18000
-
 python -m pip install zstandard==0.23.0
-python scripts/install_extension.py
-python scripts/import_surql.py --reset
+pwsh -File .\build.ps1 -NoCargo -WasmTools <wasm-tools.exe路径>
 ```
 
-`install_extension.py` 从归档重新计算 digest，定义 `ngac_modules` bucket 和 `ext::ngac_ddl`，注入 BINDINGS，并只开放 `http::post` 与目标 loopback 网络。扩展未安装、bucket 不可读、digest 不匹配或网络未放行时，DDL 会失败；系统不会切换到其他执行器。
+`-NoCargo` 复用已经构建好的 `target/wasm32-wasip2/release/ngac_ext_probe.wasm`。省略它时脚本执行 release 构建。流程包括组件化、组件层 `init` 导出剥离、wasm-tools validate、`.surli` 打包和归档检查。
 
-`--deny-arbitrary-query record,guest` 是带高权限代理实例的必要边界。若允许 RECORD 任意 `/sql`，调用者就可能直接触达扩展导出；不要在同一业务实例上同时开放任意 RECORD 查询和该 root 代理。
+当前随仓库交付的归档：
 
-## 独立验证
+- 路径：`dist/ngac_ext_probe.surli`
+- 版本：`1.1.0`
+- ABI：`5`
+- 归档 digest：`sha256:d46b5e781b2e9fbec16e0d33dde8c201125b4aa95b0c28ed0b018d19130a3d8e`
 
-主实例禁止 RECORD `/sql`，所以“普通事务不自动提权”的负例在独立临时实例执行：
+digest 是 `MANIFEST` 规范 JSON 的 SHA-256，不是整个压缩文件的哈希。
+
+## 部署与最小权限
+
+业务实例启动时启用 Surrealism、受控 file bucket 和唯一 loopback 网络目标，并禁止 RECORD/GUEST 任意查询。安装器执行以下步骤：
+
+1. 校验 `.surli` 归档、MANIFEST digest 和 guest ABI。
+2. 创建随机密码的数据库级 `ngac_ddl_editor`，角色为 `EDITOR`。
+3. 将随机用户名和密码保存在 `PERMISSIONS NONE` 的 `extension_secret:ngac_ddl`。
+4. `DEFINE EXTENSION BINDINGS` 只保存从该记录读取的 SELECT 表达式，不在 `INFO FOR DB` 中展开密码字面量。
+5. 只授予 `write`、`http::post` 与同一 loopback target，并设置 16 MiB 内存和 10 秒超时。
+6. 通过 `add()` 做健康检查，再检查扩展定义与能力配置。
+
+凭据只供扩展回连使用，不进入前端、Custom API 或业务响应。HTTP 请求同时携带工作数据库定位头和认证定位头；目标固定为安装时选择的同一 SurrealDB 实例。
+
+开发归档使用 `UNSIGNED` 加 digest 校验。生产部署还应使用签名归档、受控 secret 管理和供应链审查。
+
+## 验证
+
+在独立、可销毁的 probe 实例上执行：
 
 ```powershell
-python scripts/verify_extension.py `
-  --url http://127.0.0.1:18014 `
-  --bucket "$PWD/extensions/probe/dist"
+$env:SURREAL_URL = "http://127.0.0.1:18001"
+python .\..\..\scripts\verify_extension.py
 ```
 
-该实例需以 `memory`、`--allow-experimental surrealism`、`--allow-net 127.0.0.1:18014` 和相同 bucket allowlist 启动。验证覆盖 ABI 5、纯计算、root/RECORD 调用者事务差异、显式 root 代理的枚举与复合类型、SQL 注入拒绝和负向类型检查。GitHub Actions 使用独立 18004 等价探针端口运行同一脚本；主 E2E 验证 Custom API 审批、同步回执、失败回执与重试行为。
+探针覆盖：
 
-## 运维与安全边界
+- 归档 digest、导出列表与能力边界；
+- 数据库级 EDITOR 不能管理 IAM、不能跨数据库；
+- `INFO FOR DB` 不包含数据库 EDITOR 密码字面量；
+- RECORD 通过受限函数同步创建枚举、record、数组和复合 object 类型；
+- 第二条语句、尾随 token、非法空格与未知类型的注入在 HTTP 前被拒绝。
 
-- **独立事务**：root `/sql` 是新的 HTTP 请求和事务。DDL 已提交后，调用者后续断连或回执失败不能回滚它。若请求停在 `approved`，可对同一个 approve API 重试；仍只走扩展，且 `DEFINE TYPE OVERWRITE` 幂等。
-- **高权限代理**：`apply_type` 的能力来自 BINDINGS 中的另一组凭据和另一次 HTTP 请求，不是调用者事务自动提权。主框架禁止任意 RECORD `/sql`，业务端只能经 Custom API 间接调用。
-- **双重校验**：申请侧校验租户/集团 scope、平台超管审批和结构化 spec；WASM 再校验名称及完整文法。失败不会发出 root 请求。
-- **密钥与供应链**：ABI 5 的 `sensitive = true` 不等于对 owner 加密，root 查询 definition 仍可能看到字面量。生产应使用受控 secret、独立高权限凭据、签名归档、digest/依赖审查和受限 bucket。
-- **探针导出不是业务 API**：`sql()` 只用于证明调用者权限模型；业务只使用 `apply_type()`，不得把任意 SQL、root 参数或扩展直连接口暴露给前端。
+不要在存有重要数据的数据库中运行验证脚本。
+
+## 事务边界
+
+扩展 `/sql` 请求是独立事务。DDL 已提交后，调用方后续失败不能回滚它；如果业务回执尚未完成，可以重试同一个 approve API。执行语句使用 `DEFINE TYPE OVERWRITE`，重试保持幂等，实际执行仍只经过本扩展。
