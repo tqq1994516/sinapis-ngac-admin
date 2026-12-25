@@ -113,8 +113,26 @@ DEFINE FIELD IF NOT EXISTS last_login_at ON auth_session TYPE datetime DEFAULT t
 DEFINE FIELD IF NOT EXISTS expires_at ON auth_session TYPE datetime;
 DEFINE FIELD IF NOT EXISTS logout_at ON auth_session TYPE option<datetime> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS auth_tokens ON auth_session TYPE array<object> FLEXIBLE DEFAULT [];
+-- Cross-request cache of the user's upward ASSIGN closure. It is valid only for
+-- one user node, one global generation and the bounded validity interval. Cache
+-- hits are read-only; these fields are never exposed through Custom API DTOs.
+DEFINE FIELD IF NOT EXISTS cache_user_node ON auth_session TYPE option<record<node>> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS cache_closure ON auth_session TYPE array<record<node>> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS cache_generation ON auth_session TYPE option<int> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS cache_built_at ON auth_session TYPE option<datetime> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS cache_valid_until ON auth_session TYPE option<datetime> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS created_at ON auth_session TYPE datetime DEFAULT time::now();
 DEFINE INDEX IF NOT EXISTS auth_session_user ON auth_session FIELDS user;
+
+-- A single generation row invalidates every cached user closure synchronously.
+-- Finite ASSIGN expirations additionally bound cache_valid_until, so time alone
+-- can never leave an expired membership in a cached closure.
+DEFINE TABLE IF NOT EXISTS authz_cache_state SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD IF NOT EXISTS generation ON authz_cache_state TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS updated_at ON authz_cache_state TYPE datetime DEFAULT time::now();
+UPSERT authz_cache_state:global SET
+  generation = generation ?? 0,
+  updated_at = updated_at ?? time::now();
 
 -- ---------------------------------------------------------------------------
 -- NGAC relation tables

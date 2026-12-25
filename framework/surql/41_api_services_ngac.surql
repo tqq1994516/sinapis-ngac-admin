@@ -35,7 +35,11 @@ DEFINE FUNCTION OVERWRITE fn::api::ngac_check($req: object) -> object {
     RETURN fn::http::error(404, "node_not_found", "Object node was not found", { field: "object" });
   };
 
-  LET $decision = fn::ngac::check($user_node, $object_node, $op);
+  LET $decision = IF $user_node = $ctx.user_node {
+    fn::ngac::check_with_context($ctx, $object_node, $op)
+  } ELSE {
+    fn::ngac::check($user_node, $object_node, $op)
+  };
   RETURN fn::http::ok(200, $decision);
 };
 

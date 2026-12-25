@@ -90,8 +90,100 @@ DEFINE ACCESS OVERWRITE app_user ON DATABASE TYPE RECORD
         expires_at = $now + 30d;
       UPDATE $user.id SET login_state = "online", last_login_at = $now;
     };
+    -- Refresh only a stale/missing closure before route or GraphQL PERMISSIONS.
+    -- Ordinary cache hits perform no session write in this authentication hook.
+    LET $current_session = SELECT * FROM ONLY $login_session.id;
+    fn::auth::resolve_ngac($current_session);
     RETURN SELECT * FROM ONLY $login_session.id;
   };
+
+-- Pure-read resolver for route PERMISSIONS and GraphQL table PERMISSIONS. On a
+-- miss it computes a correct live closure but cannot persist it; AUTHENTICATE
+-- normally refreshes the cache before either permission subsystem runs.
+DEFINE FUNCTION OVERWRITE fn::auth::read_ngac($subject: any) -> object {
+  LET $now = time::now();
+  LET $login_session = IF type::is_object($subject) {
+    $subject
+  } ELSE IF type::is_record($subject) {
+    SELECT * FROM ONLY $subject
+  } ELSE {
+    NONE
+  };
+  IF $login_session = NONE OR $login_session = NULL OR $login_session.user = NONE {
+    RETURN { session_id: NONE, user_node: NONE, closure: [], at: $now, generation: 0, cache_hit: false, valid_until: NONE };
+  };
+  -- A RECORD caller may resolve only its own current device session. This also
+  -- prevents arbitrary-SQL presets from turning the resolver into a cross-session oracle.
+  IF $auth != NONE AND $login_session.id != $auth {
+    RETURN { session_id: NONE, user_node: NONE, closure: [], at: $now, generation: 0, cache_hit: false, valid_until: NONE };
+  };
+  LET $user = SELECT * FROM ONLY $login_session.user;
+  IF $user = NONE OR $user = NULL OR $user.node = NONE {
+    RETURN { session_id: $login_session.id, user_node: NONE, closure: [], at: $now, generation: 0, cache_hit: false, valid_until: NONE };
+  };
+
+  LET $state = SELECT * FROM ONLY authz_cache_state:global;
+  LET $generation = IF $state != NONE { $state.generation } ELSE { 0 };
+  IF $login_session.cache_user_node = $user.node
+    AND $login_session.cache_generation = $generation
+    AND $login_session.cache_valid_until != NONE
+    AND $login_session.cache_valid_until > $now
+    AND array::len($login_session.cache_closure) > 0
+    AND $login_session.cache_closure[0] = $user.node {
+    RETURN {
+      session_id: $login_session.id,
+      user_node: $user.node,
+      closure: $login_session.cache_closure,
+      at: $now,
+      generation: $generation,
+      cache_hit: true,
+      built_at: $login_session.cache_built_at,
+      valid_until: $login_session.cache_valid_until
+    };
+  };
+
+  LET $closure = fn::ngac::up_user_at($user.node, 32, $now);
+  -- The earliest finite ASSIGN whose endpoints are both in this closure bounds
+  -- its validity conservatively. No timer is needed at the expiry boundary.
+  LET $next_expiry = array::first(
+    SELECT VALUE until FROM assign
+    WHERE in IN $closure AND out IN $closure
+      AND until != NONE AND until > $now
+    ORDER BY until ASC LIMIT 1
+  );
+  LET $valid_until = IF $next_expiry != NONE AND $next_expiry < $login_session.expires_at {
+    $next_expiry
+  } ELSE {
+    $login_session.expires_at
+  };
+  RETURN {
+    session_id: $login_session.id,
+    user_node: $user.node,
+    closure: $closure,
+    at: $now,
+    generation: $generation,
+    cache_hit: false,
+    built_at: $now,
+    valid_until: $valid_until
+  };
+};
+
+-- The only cache writer. Native AUTHENTICATE invokes it after session/jti checks.
+-- Route permissions, middleware and GraphQL use read_ngac only. No token, final
+-- decision or object closure enters this cache.
+DEFINE FUNCTION OVERWRITE fn::auth::resolve_ngac($subject: any) -> object {
+  LET $resolved = fn::auth::read_ngac($subject);
+  IF $resolved.cache_hit = true OR $resolved.session_id = NONE OR $resolved.user_node = NONE {
+    RETURN $resolved;
+  };
+  UPDATE $resolved.session_id SET
+    cache_user_node = $resolved.user_node,
+    cache_closure = $resolved.closure,
+    cache_generation = $resolved.generation,
+    cache_built_at = $resolved.built_at,
+    cache_valid_until = $resolved.valid_until;
+  RETURN $resolved;
+};
 
 -- ---------------------------------------------------------------------------
 -- Response / HTTP helpers
@@ -151,7 +243,10 @@ DEFINE FUNCTION OVERWRITE fn::mw::auth($req: object, $next: function) -> object 
   };
 
   LET $group = IF $tenant != NONE AND $tenant.group != NONE { $tenant.group } ELSE { $user.group };
-  LET $platform = fn::ngac::is_member($user.node, type::record("node", "ua_platform_superadmin"));
+  -- AUTHENTICATE has already maintained the cross-request cache. Keep the whole
+  -- request permission path read-only; a race/miss still returns a live closure.
+  LET $resolved = fn::auth::read_ngac($login_session);
+  LET $platform = node:ua_platform_superadmin IN $resolved.closure;
 
   LET $ctx = {
     session_id: $login_session.id,
@@ -164,7 +259,10 @@ DEFINE FUNCTION OVERWRITE fn::mw::auth($req: object, $next: function) -> object 
     tenant_slug: IF $tenant != NONE { record::id($tenant.id) } ELSE { NONE },
     tenant_name: IF $tenant != NONE { $tenant.name } ELSE { NONE },
     group_id: $group,
-    platform_admin: $platform
+    platform_admin: $platform,
+    -- Internal request cache; auth_me returns an explicit public projection.
+    user_closure: $resolved.closure,
+    authz_at: $resolved.at
   };
 
   RETURN $next($req + { context: { ctx: $ctx } });
@@ -183,6 +281,9 @@ DEFINE FUNCTION OVERWRITE fn::authz::is_tenant_admin($ctx: object, $tenant: any)
   IF !record::exists($ua) {
     RETURN false;
   };
+  IF type::is_array($ctx.user_closure) {
+    RETURN $ua IN $ctx.user_closure;
+  };
   RETURN fn::ngac::is_member($ctx.user_node, $ua);
 };
 
@@ -194,6 +295,9 @@ DEFINE FUNCTION OVERWRITE fn::authz::is_group_admin($ctx: object, $group: any) -
   LET $ua = type::record("node", "ua_group_" + record::id($gid) + "_admin");
   IF !record::exists($ua) {
     RETURN false;
+  };
+  IF type::is_array($ctx.user_closure) {
+    RETURN $ua IN $ctx.user_closure;
   };
   RETURN fn::ngac::is_member($ctx.user_node, $ua);
 };

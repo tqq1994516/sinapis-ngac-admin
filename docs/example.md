@@ -150,9 +150,33 @@ curl -sS "$BASE/auth/me" \
   -H "Authorization: Bearer $ACCESS" | python -m json.tool
 ```
 
-原生 `/signin` 响应包含 `code`、`details` 和 `token`；本项目的 `WITH REFRESH` 配置使 `token` 为 `{access, refresh}` 对象。这里仅取 `token.access` 用于 curl 业务接口演示。每次登录创建一条 `auth_session`，并把它与账号的 `login_state` 投影设为 online；原生 refresh 复用同一会话、登记新 jti 并更新时间，普通业务请求不会重复更新时间。
+原生 `/signin` 响应包含 `code`、`details` 和 `token`；本项目的 `WITH REFRESH` 配置使 `token` 为 `{access, refresh}` 对象。这里仅取 `token.access` 用于 curl 业务接口演示。每次登录创建一条 `auth_session`，并把它与账号的 `login_state` 投影设为 online；原生 refresh 复用同一会话、登记新 jti 并更新时间，普通业务请求不会重复更新登录时间，但 generation 失效或有限期到期后会重建该设备的用户闭包缓存。
 
 可用 `GET /auth/sessions` 查看本账号的脱敏设备会话。完整 token 对和自动续期请使用 `frontend/` 中的 JS SDK：`logout()` 调用 `POST /auth/logout` 只退出当前会话，`logoutAll()` 调用 `POST /auth/logout-all` 退出账号全部会话；两者随后都执行原生 `revoke()` 与 `invalidate()`。offline 会话的 access 和 refresh 都会立即被数据库拒绝。
+
+#### 样例数据下的用户闭包缓存
+
+登录时原生 `AUTHENTICATE` 已建立第一条设备缓存，所以连续调用 `/auth/me`、`/auth/routes` 和资源接口会复用同一闭包。内部缓存不会出现在这些接口的响应中；运维可用 root `/sql` 查看，浏览器不能执行这些查询：
+
+```surql
+SELECT id, user, cache_user_node, cache_closure, cache_generation,
+       cache_built_at, cache_valid_until
+FROM auth_session
+WHERE user = app_user:alice
+ORDER BY created_at DESC LIMIT 1;
+
+SELECT generation FROM ONLY authz_cache_state:global;
+```
+
+| 样例操作 | 当前实现的预期结果 |
+| --- | --- |
+| Alice 登录后连续请求 | `cache_closure` 包含 `u_alice`、member/finance UA、`ua_acme_all` 与 `pc_acme`；有效命中时 `cache_built_at` 和闭包不变 |
+| 管理员新增/删除一条 ASSIGN | 同一事务推进全局 generation；各设备下一次认证 miss 并重建，不需要重新登录 |
+| 新增/删除 Bob 的 PROHIBIT | generation 和 Bob 的用户闭包可以保持不变，但下一次 check 立即拒绝/恢复，因为禁止实时读取 |
+| Bob 的 `ua_acme_temp` ASSIGN 到期 | 该边的 `until` 已缩短缓存有效期；下一次请求现场去掉 temp 分支，不依赖清理任务 |
+| 当前设备登出 | 当前会话 `cache_user_node/cache_valid_until = NONE`、`cache_closure = []`；旧 Bearer 得到 401，其他设备不受影响 |
+
+`scripts/e2e_test.py` 的最后一组会把上述行为做成实际写入和时间边界断言，包括短于会话期限的临时 ASSIGN、同步 generation、实时 PROHIBIT、结构 UA 删除和登出清空。
 
 ### 5.2 NGAC 决策与审计
 

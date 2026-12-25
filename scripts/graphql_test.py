@@ -26,6 +26,7 @@ Environment overrides:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -106,6 +107,28 @@ def graphql(query: str, token: str | None = None) -> tuple[int, object]:
         token,
         {"Surreal-NS": NS, "Surreal-DB": DB},
     )
+
+
+def sql(query: str, token: str | None = None, as_root: bool = False) -> list:
+    hdr = {
+        "Accept": "application/json",
+        "Content-Type": "text/plain; charset=utf-8",
+        "Surreal-NS": NS,
+        "Surreal-DB": DB,
+    }
+    if as_root:
+        user = os.environ.get("SURREAL_USER", "root")
+        password = os.environ.get("SURREAL_PASS", "root")
+        hdr["Authorization"] = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+    elif token:
+        hdr["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(BASE + "/sql", data=query.encode(), headers=hdr, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        payload = json.loads(exc.read().decode() or "[]")
+    return payload if isinstance(payload, list) else [payload]
 
 
 def access_from_signin(payload: object) -> str:
@@ -258,6 +281,37 @@ def main() -> int:
     status, payload = request("POST", "/graphql", {"query": "{ gqlResources { id } }"},
                               None, {"Surreal-NS": NS, "Surreal-DB": DB, "X-Tenant": "globex"})
     check(status == 403, "an X-Tenant header alone cannot widen GraphQL scope", payload)
+
+    # ------------------------------------------------------------------ cache subject binding
+    section("Closure cache resolvers are bound to the current RECORD session")
+    alice_rows = sql("SELECT id FROM auth_session WHERE user = app_user:alice LIMIT 1;", as_root=True)[0].get("result") or []
+    super_rows = sql("SELECT id, cache_built_at, cache_closure FROM auth_session WHERE user = app_user:superadmin LIMIT 1;", as_root=True)[0].get("result") or []
+    alice_session = str(alice_rows[0].get("id", "")) if alice_rows else ""
+    super_session = super_rows[0] if super_rows else {}
+    super_key = str(super_session.get("id", "")).split(":", 1)[-1]
+    own = sql(
+        "RETURN fn::auth::read_ngac("
+        f"type::record('auth_session', '{alice_session.split(':', 1)[-1]}'));", token=alice,
+    )[0].get("result") or {}
+    check(own.get("session_id") is None and own.get("closure") == [],
+          "direct RECORD SQL cannot bypass the closed auth_session table through the resolver", own)
+    other = sql(
+        f"RETURN fn::auth::read_ngac(type::record('auth_session', '{super_key}'));", token=alice,
+    )[0].get("result") or {}
+    check(other.get("session_id") is None and other.get("closure") == [],
+          "a RECORD user cannot read another session's cached graph", other)
+    forged = sql(
+        f"RETURN fn::auth::resolve_ngac(type::record('auth_session', '{super_key}'));", token=alice,
+    )[0].get("result") or {}
+    super_after = sql(
+        f"SELECT cache_built_at, cache_closure FROM ONLY type::record('auth_session', '{super_key}');",
+        as_root=True,
+    )[0].get("result") or {}
+    check(forged.get("session_id") is None and forged.get("closure") == []
+          and super_after.get("cache_built_at") == super_session.get("cache_built_at")
+          and super_after.get("cache_closure") == super_session.get("cache_closure"),
+          "a RECORD user cannot rebuild or write another session's cache",
+          {"forged": forged, "before": super_session, "after": super_after})
 
     print(f"\n==== RESULT: {PASSED} passed, {FAILED} failed, {SKIPPED} skipped ====")
     return 0 if FAILED == 0 else 1

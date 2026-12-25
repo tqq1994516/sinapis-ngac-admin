@@ -50,7 +50,7 @@ await db.invalidate();        // 当前 SDK 连接立即退出认证状态
 
 1. access 默认 15 分钟，refresh grant/session 默认 30 天，由 SurQL 的 `DEFINE ACCESS ... WITH REFRESH` 配置。每次 SIGNUP/SIGNIN 返回一条新的 `auth_session`；refresh 不新增会话。
 2. SDK 在 access 到期前自动续期并轮换 refresh；`auth` 事件把最新 token 对同步到封装层，Custom API 始终读取最新 access。原生 token 的 `ID` 在 refresh 前后保持同一个会话 ID。
-3. token 对放在 `sessionStorage`，只用于当前标签页会话恢复。恢复时显式调用 `authenticate({access, refresh})`，避免依赖已经过期的 access。
+3. token 对放在 `sessionStorage`，只用于当前标签页会话恢复。恢复时显式调用 `authenticate({access, refresh})`，避免依赖已经过期的 access。原生 `AUTHENTICATE` 同时校验/重建当前设备的用户闭包缓存；缓存命中不写库，失效时才更新内部字段，前端不需要额外调用。
 4. 当前服务可能禁止 guest RPC 的 `USE`，所以 `connect()` 不预选 NS/DB；NS/DB 只放在 record `signup/signin` 参数中。
 5. `src/lib/custom-api.ts` 只发 HTTP `Authorization: Bearer <原生JWT>`；SurrealDB 在 Custom API 前验证 JWT，`fn::mw::auth` 从 `$auth` 获取 `auth_session`，再通过 `$auth.user` 获取账号 record ID 并建立 NGAC 上下文。
 6. 身份与当前会话通过 `GET /auth/me` 获取，账号的会话列表通过 `GET /auth/sessions` 获取，页面与接口清单通过 `GET /auth/routes` 获取。
@@ -58,12 +58,12 @@ await db.invalidate();        // 当前 SDK 连接立即退出认证状态
 ## 登出的准确语义
 
 - 原生 SIGNIN 校验密码后创建一条 `online` 会话；SIGNUP 创建账号后也创建第一条会话。会话的 `last_login_at` 表示该设备最近一次成功登录或原生 refresh 的登记时间，账号行只保存聚合投影。
-- `AUTHENTICATE` 通过首次见到的 access `jti` 区分新签发 token 与普通请求：登录和 refresh 时在当前会话登记 `{jti, exp, revoked:false}` 并更新时间，普通业务请求只校验，不重复更新时间。
-- `POST /auth/logout` 只把当前 `$auth` 会话设为 `offline`，并撤销其未过期 jti。当前设备的 access/refresh 立即失效，其他在线设备仍可继续调用和 refresh。
-- `POST /auth/logout-all` 把 `$auth.user` 下全部会话设为 `offline` 并撤销各自 jti。其他设备的 grant 不需要被当前浏览器逐个枚举，数据库会在 refresh 的 AUTHENTICATE 阶段拒绝 offline 会话。
+- `AUTHENTICATE` 通过首次见到的 access `jti` 区分新签发 token 与普通请求：登录和 refresh 时在当前会话登记 `{jti, exp, revoked:false}` 并更新时间。普通业务请求不重复更新登录时间；若 generation 失效或缓存到期，只重建当前会话的用户闭包缓存。
+- `POST /auth/logout` 只把当前 `$auth` 会话设为 `offline`，撤销其未过期 jti 并清空用户闭包缓存。当前设备的 access/refresh 立即失效，其他在线设备仍可继续调用和 refresh。
+- `POST /auth/logout-all` 把 `$auth.user` 下全部会话设为 `offline`、撤销各自 jti 并清空缓存。其他设备的 grant 不需要被当前浏览器逐个枚举，数据库会在 refresh 的 AUTHENTICATE 阶段拒绝 offline 会话。
 - 两种浏览器封装随后都调用 `revoke()` 撤销当前 refresh grant、`invalidate()` 清理当前 SDK 连接。如果调用数据库登出时 access 已过期，封装会先用完整 token 对 refresh 一次，再重试数据库登出。
 - 重新登录创建新会话，不清除旧会话的撤销状态；新 token 可以使用，旧 token 不会复活。过期 jti 会由后续认证请求清理，原始 access/refresh token 永不入库。
-- `/auth/me` 只暴露账号和当前会话的安全投影，`/auth/sessions` 只返回本账号脱敏会话；两者都不返回 `auth_tokens` 或密码哈希。
+- `/auth/me` 只暴露账号和当前会话的安全投影，`/auth/sessions` 只返回本账号脱敏会话；两者都不返回 `auth_tokens`、密码哈希、`cache_*` 或内部请求闭包。
 - 浏览器封装只是开发体验边界，不是安全边界：前端代码可以被查看或修改，真正的鉴权仍在数据库 Custom API 和 NGAC 函数中执行。
 
 ## 路由与页面权限

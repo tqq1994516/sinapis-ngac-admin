@@ -49,6 +49,36 @@ DEFINE FUNCTION OVERWRITE fn::ngac::up($start: record, $max_depth: int) -> array
   RETURN fn::ngac::up_at($start, $max_depth, time::now());
 };
 
+-- User closures follow active ASSIGN edges only. GOVERN controls structural
+-- administration, not permission inheritance, so it must not grant user access.
+-- The returned array always starts with the user node, including without a UA.
+DEFINE FUNCTION OVERWRITE fn::ngac::up_user_rec(
+  $frontier: array, $visited: array, $depth: int, $max_depth: int, $now: datetime
+) -> array {
+  IF $depth >= $max_depth OR array::len($frontier) = 0 {
+    RETURN $visited;
+  };
+  LET $assigned = array::flatten(
+    SELECT VALUE ->(assign WHERE until = NONE OR until > $now)->node
+    FROM node WHERE id IN $frontier
+  );
+  LET $fresh = array::complement(array::distinct($assigned), $visited);
+  IF array::len($fresh) = 0 {
+    RETURN $visited;
+  };
+  RETURN fn::ngac::up_user_rec(
+    $fresh, array::concat($visited, $fresh), $depth + 1, $max_depth, $now
+  );
+};
+
+DEFINE FUNCTION OVERWRITE fn::ngac::up_user_at($start: record, $max_depth: int, $now: datetime) -> array {
+  RETURN fn::ngac::up_user_rec([$start], [$start], 0, $max_depth, $now);
+};
+
+DEFINE FUNCTION OVERWRITE fn::ngac::up_user($start: record, $max_depth: int) -> array {
+  RETURN fn::ngac::up_user_at($start, $max_depth, time::now());
+};
+
 -- PCs reachable from a node (including the node itself if it is a PC).
 DEFINE FUNCTION OVERWRITE fn::ngac::pcs_of($start: record) -> array {
   IF !record::exists($start) {
@@ -78,13 +108,15 @@ DEFINE FUNCTION OVERWRITE fn::ngac::is_member($user_node: record, $attribute: re
   IF !record::exists($user_node) OR !record::exists($attribute) {
     RETURN false;
   };
-  RETURN $attribute IN fn::ngac::up($user_node, 32);
+  RETURN $attribute IN fn::ngac::up_user($user_node, 32);
 };
 
--- Compact decision used by CRUD, route policy, lists and GraphQL. Full closures,
--- expired evidence and blocking-point objects are computed only by explain().
-DEFINE FUNCTION OVERWRITE fn::ngac::check($user_node: record, $object_node: record, $op: string) -> object {
-  LET $now = time::now();
+-- Compact decision used by CRUD, route policy, lists and GraphQL. Only the user
+-- closure is reusable. Object traversal, prohibitions, associations and PC
+-- coverage are always evaluated at the same current timestamp.
+DEFINE FUNCTION OVERWRITE fn::ngac::check_cached(
+  $user_node: record, $user_closure: array, $object_node: record, $op: string, $now: datetime
+) -> object {
   IF !record::exists($user_node) {
     RETURN {
       allowed: false, reason: "no_user_node", op: $op,
@@ -98,7 +130,12 @@ DEFINE FUNCTION OVERWRITE fn::ngac::check($user_node: record, $object_node: reco
     };
   };
 
-  LET $u_closure = fn::ngac::up_at($user_node, 32, $now);
+  -- A missing or mismatched closure fails closed into a fresh traversal.
+  LET $u_closure = IF array::len($user_closure) > 0 AND $user_closure[0] = $user_node {
+    $user_closure
+  } ELSE {
+    fn::ngac::up_user_at($user_node, 32, $now)
+  };
   LET $o_closure = fn::ngac::up_at($object_node, 32, $now);
   LET $user_uas = SELECT VALUE id FROM node WHERE id IN $u_closure AND kind = "ua";
   LET $object_oas = SELECT VALUE id FROM node WHERE id IN $o_closure AND (kind = "oa" OR kind = "object");
@@ -123,7 +160,7 @@ DEFINE FUNCTION OVERWRITE fn::ngac::check($user_node: record, $object_node: reco
     };
   };
 
-  -- Deny first: any active prohibition matching user closure, object closure and op blocks.
+  -- Deny first: active PROHIBIT rows are never cached.
   LET $prohib = SELECT VALUE id FROM prohibit
     WHERE in IN $u_closure AND out IN $o_closure AND $op IN ops
       AND (until = NONE OR until > $now);
@@ -134,6 +171,7 @@ DEFINE FUNCTION OVERWRITE fn::ngac::check($user_node: record, $object_node: reco
     };
   };
 
+  -- ASSOC rows and their PC coverage are never cached either.
   LET $assoc_active = SELECT id, in, out, ops, until FROM assoc
     WHERE in IN $u_closure AND out IN $o_closure AND $op IN ops
       AND (until = NONE OR until > $now);
@@ -158,12 +196,29 @@ DEFINE FUNCTION OVERWRITE fn::ngac::check($user_node: record, $object_node: reco
   };
 };
 
+DEFINE FUNCTION OVERWRITE fn::ngac::check($user_node: record, $object_node: record, $op: string) -> object {
+  LET $now = time::now();
+  LET $closure = fn::ngac::up_user_at($user_node, 32, $now);
+  RETURN fn::ngac::check_cached($user_node, $closure, $object_node, $op, $now);
+};
+
+-- Request-context entry point. Callers without the internal cache fields retain
+-- the original live behaviour, so auxiliary/admin contexts remain compatible.
+DEFINE FUNCTION OVERWRITE fn::ngac::check_with_context($ctx: object, $object_node: record, $op: string) -> object {
+  IF type::is_array($ctx.user_closure) AND type::is_datetime($ctx.authz_at) {
+    RETURN fn::ngac::check_cached(
+      $ctx.user_node, $ctx.user_closure, $object_node, $op, $ctx.authz_at
+    );
+  };
+  RETURN fn::ngac::check($ctx.user_node, $object_node, $op);
+};
+
 -- Audit-grade explanation: full active/expired evidence and a list of blocking points.
 -- This deliberately owns the detailed projection so normal authorization stays compact.
 DEFINE FUNCTION OVERWRITE fn::ngac::explain($user_node: record, $object_node: record, $op: string) -> object {
   LET $res = fn::ngac::check($user_node, $object_node, $op);
   LET $now = $res.evaluated_at;
-  LET $u_closure = IF $res.reason = "no_user_node" { [] } ELSE { fn::ngac::up_at($user_node, 32, $now) };
+  LET $u_closure = IF $res.reason = "no_user_node" { [] } ELSE { fn::ngac::up_user_at($user_node, 32, $now) };
   LET $o_closure = IF $res.reason = "no_object_node" { [] } ELSE { fn::ngac::up_at($object_node, 32, $now) };
   LET $has_both = array::len($u_closure) > 0 AND array::len($o_closure) > 0;
   LET $user_uas = SELECT VALUE id FROM node WHERE id IN $u_closure AND kind = "ua";

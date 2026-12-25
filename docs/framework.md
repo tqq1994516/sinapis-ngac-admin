@@ -7,6 +7,7 @@
 - 所有业务接口都通过 `DEFINE API` 暴露，配合自定义 middleware（`fn::mw::auth`）和 service function（`fn::api::*`）实现。
 - 注册、登录和 refresh 使用原生 **RECORD access + WITH REFRESH**（JS SDK 前端）。每次登录创建一条 `auth_session`，原生 token 身份稳定对应该会话；Custom API 接受原生 Bearer JWT，通过 `$auth.user` 建立账号与 NGAC 上下文。`POST /auth/logout` 退出当前设备，`POST /auth/logout-all` 退出全部设备；原始 token 不进入业务表。
 - 授权使用 **NGAC（Next Generation Access Control）** 图模型：`node` + `assign` / `assoc` / `prohibit` 三类带属性策略边，另以无属性轻量 `govern` 表达资源 object 到 OA 的固定治理关系。
+- 用户向上 ASSIGN 闭包采用请求上下文 + 设备会话两级缓存；generation 和有限期到期提供同步失效，最终 ASSOC/PROHIBIT 权限决策仍实时计算。
 - 提供数据驱动的类型化标签：不可变命名类型、全局标签定义、接口默认值、递归运行时校验和权限过滤 selector；不支持 `result`，基础标量是 `str / float / bool / datetime / record / range<min,max>`。
 - 支持永久（`until = NONE`）与有限期（`until = 未来时间`）的授权和禁止。
 - 提供决策解释（`/ngac/explain`）、完整 NGAC 图查询（`/ngac/graph`）和版本历史（`/history/:table/:id`）。
@@ -23,31 +24,34 @@ JS SDK: signup / signin / WITH REFRESH / revoke / invalidate
         │             Custom API: sessions / logout / logout-all
         │  Authorization: Bearer <原生 access JWT>
         ▼
-SurrealDB HTTP: /api/ngac/main/<route>
-        │  验证原生 RECORD access JWT，$auth 指向 auth_session
+原生 AUTHENTICATE: 校验会话/jti + 校验或重建会话级用户闭包
+        │  $auth 指向 auth_session
         ▼
 DEFINE API route (framework/surql/50_api_routes.surql)
+        │  方法级 PERMISSIONS: fn::route::allow() 纯读缓存 resolver
         │  middleware:
         │    api::req::body('json') / api::res::body('json')
-        │    fn::mw::auth()  -> 校验会话，经 $auth.user 构造受信任 ctx
+        │    fn::mw::auth() -> 经 $auth.user 构造 ctx，复用用户闭包
         ▼
 Service function fn::api::* (40/41/42/43/44/45)
-        │  调用 helpers (30)、NGAC 决策引擎 (20) 与标签校验器 (25)
+        │  helpers + 实时对象/ASSOC/PROHIBIT/PC 决策 + 标签校验
         ▼
 Tables: group / tenant / node / resource / app_user / auth_session
+        authz_cache_state（闭包 generation）
         assign / assoc / prohibit（带属性的经典 RELATION）
         govern（LIGHTWEIGHT）/ change_event（时间线索引）
         tag_type / tag_def / tag_interface / entity_tag / entity_interface
-Synchronous EVENTs (15): 资源 <-> object/govern 联动 + 变更时间线
+Synchronous EVENTs (15): 资源联动 + 变更时间线 + 缓存失效
         │
         ▼
 Versioned SurrealKV: SELECT ... VERSION + retention=90d
 ```
 
-- **路由层**（`50_api_routes.surql`）：只声明公开 `/health` 和受保护业务路由；受保护路由统一使用 `api::req::body('json'), api::res::body('json'), fn::mw::auth()` 中间件链。原生 `/signup`、`/signin` 和 SDK RPC 不属于 Custom API。
-- **认证中间件**（`fn::mw::auth`）：只读取 HTTP 层验证后的 `$auth`，要求它指向 `auth_session`；校验会话 online/未过期，再通过 `$auth.user` 校验账号 active、NGAC node 与租户状态，计算 `platform_admin` 并注入 `$request.context.ctx`。
-- **服务层**（`fn::api::*`）：参数校验、认证/管理权限检查、NGAC 决策检查、数据读写、统一响应封装。
-- **NGAC 引擎**（`20_ngac_core.surql`）：带 visited 集合和深度上限的 BFS 闭包、PReview 风格决策、解释审计。
+- **原生认证阶段**（`DEFINE ACCESS ... AUTHENTICATE`）：先校验 online 会话、到期时间、账号/租户状态及 access jti，再调用 `fn::auth::resolve_ngac`。缓存有效时不写库；miss、generation 过期或有限期到期时才重建当前会话的内部闭包。
+- **路由层**（`50_api_routes.surql`）：只声明公开 `/health` 和受保护业务路由；方法级 `PERMISSIONS` 先于 middleware 调用纯读 `fn::auth::read_ngac`，受保护路由统一使用 `api::req::body('json'), api::res::body('json'), fn::mw::auth()` 中间件链。原生 `/signup`、`/signin` 和 SDK RPC 不属于 Custom API。
+- **认证中间件**（`fn::mw::auth`）：只读取 HTTP 层验证后的 `$auth`，要求它指向 `auth_session`；校验会话 online/未过期，再通过 `$auth.user` 校验账号 active、NGAC node 与租户状态。它纯读 resolver 并把 `user_closure`、统一评估时间 `authz_at` 和公开账号字段注入 `$request.context.ctx`；进入 middleware 后的路由清单、管理角色、行字段策略与资源判定不再重复执行用户 BFS。
+- **服务层**（`fn::api::*`）：参数校验、认证/管理权限检查、基于请求闭包的实时 NGAC 决策、数据读写、统一响应封装。
+- **NGAC 引擎**（`20_ngac_core.surql`）：ASSIGN-only 用户闭包、对象 ASSIGN/GOVERN 闭包、带 visited 集合和深度上限的 BFS、PReview 风格实时决策、解释审计。
 - **数据层**（`10_schema.surql`）：应用元数据、统一策略图、业务资源和用户。
 - **标签层**（`12_tag_schema.surql` + `25_tag_core.surql`）：不可变命名类型、标签定义/接口、实体标签关系、递归值校验、默认值/合并策略与 selector 权限过滤。
 - **事件层**（`15_events.surql`）：8 个默认同步事件在同一事务内维护 object/govern、资源投影、删除清理和 `change_event`；成功响应不依赖后续异步任务。
@@ -59,12 +63,12 @@ Versioned SurrealKV: SELECT ... VERSION + retention=90d
 ```text
 framework/surql/
   00_bootstrap.surql          # 创建 namespace `ngac` 与 database `main`
-  10_schema.surql             # 表、字段、索引、LIGHTWEIGHT 与 INLINE 缓存
+  10_schema.surql             # 表、字段、索引、INLINE 配置与会话闭包缓存
   12_tag_schema.surql         # 类型、标签定义、接口和实体标签关系
-  15_events.surql             # 同步资源事件与 change_event 捕获
-  20_ngac_core.surql          # 闭包、PC 计算、check、explain
+  15_events.surql             # 同步资源事件、change_event 与缓存 generation 失效
+  20_ngac_core.surql          # 用户/对象闭包、上下文决策、实时 check 与 explain
   25_tag_core.surql           # 标签 Schema/值校验、写入、权限与 selector
-  30_auth_authz.surql         # RECORD access、auth_session、$auth middleware、权限 helper
+  30_auth_authz.surql         # RECORD access、缓存 resolver、AUTHENTICATE 与 middleware
   34_policy.surql             # 路由 / 行 / 字段三层策略表与库内校验函数
   40_api_services_auth.surql  # 身份、会话列表、当前设备与全设备登出
   41_api_services_ngac.surql  # check / explain / graph + node / edge CRUD
@@ -166,8 +170,13 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 | `expires_at` | 会话到期时间，与原生 30 天 session 配置一致；refresh 时延长 |
 | `logout_at` | 当前会话退出时间，未退出为 `NONE` |
 | `auth_tokens` | 当前会话未过期 access token 的 `{jti, exp, revoked}` 摘要，不保存原始 access/refresh token |
+| `cache_user_node` / `cache_closure` | 当前设备对应的 NGAC user 节点及其向上 ASSIGN 闭包；不包含对象闭包或最终决策 |
+| `cache_generation` | 构建闭包时读取的全局结构 generation |
+| `cache_built_at` / `cache_valid_until` | 构建时间与有效期；取闭包内有限 ASSIGN 的最早到期和设备会话到期的较早者 |
 
-两张表均为 `PERMISSIONS NONE`。密码哈希和 jti 摘要不进入 `/auth/me`、`/auth/sessions`、管理员 DTO 或 GraphQL 公共字段；会话表不开启 CHANGEFEED，避免额外保留 token 元数据历史。
+两张表均为 `PERMISSIONS NONE`。密码哈希、jti 摘要和内部闭包缓存不进入 `/auth/me`、`/auth/sessions`、管理员 DTO 或 GraphQL 公共字段；会话表不开启 CHANGEFEED，避免额外保留 token 元数据历史。RECORD 用户直接通过任意 SQL 调用 resolver 也受会话表权限约束，不能读取或改写其他设备的缓存。
+
+`authz_cache_state:global` 只保存单调递增的 `generation`。它同样是 `PERMISSIONS NONE`，由同步 EVENT 在 ASSIGN 或关键结构节点变化时推进；不需要 CHANGEFEED，也不承担定时清理。缓存只含 record ID、generation 与时间，不含原始 token。
 
 ### 4.5 原生 grant 与会话关联
 
@@ -247,19 +256,45 @@ NGAC 回答「这个用户对这个对象能做这个操作吗」，但后台管
 ### 5.1 闭包
 
 ```text
-up(node) = 从 node 出发沿活跃 assign 与轻量 govern 向上可达的所有节点（含自身）
+up_user(user) = 从 user 出发沿活跃 ASSIGN 向上可达的所有节点（含自身）
+up_object(object) = 从 object 出发沿活跃 ASSIGN 与轻量 GOVERN 向上可达的所有节点（含自身）
 ```
 
-- `assign` 分支只走 `until = NONE` 或 `until > now` 的边；`govern` 没有有效期字段，存在即作为固定治理关系参与闭包。
-- 两支使用图遍历后合并去重，并用带 `visited` 的 BFS 避免 DAG 多路径指数爆炸；决策深度上限 32，部分管理 helper 使用 64。
+- 用户闭包只跟随 `until = NONE` 或 `until > now` 的 ASSIGN；GOVERN 是资源结构治理关系，不会被当作用户权限继承。
+- 对象闭包的两支图遍历合并去重；两类闭包都用带 `visited` 的 BFS 避免 DAG 多路径指数爆炸。决策深度上限 32，部分管理 helper 使用 64。
 - 从闭包中按 `kind` 提取：用户侧 `ua`、`pc`；对象侧 `oa`/`object`、`pc`。
+- `fn::ngac::check_with_context(ctx, object, op)` 接收请求内闭包；`fn::ngac::check_cached(subject, user, object, op)` 接收纯读 resolver 的会话闭包。两者只省去用户 BFS，后续判定与 `fn::ngac::check(user, object, op)` 完全相同。
 
-### 5.2 `check` 决策流程（`fn::ngac::check`）
+### 5.2 两级用户闭包缓存与失效
+
+| 层级 | 保存位置 | 生命周期与使用方 |
+| --- | --- | --- |
+| 请求内 | `$request.context.ctx.user_closure` + `authz_at` | `fn::mw::auth` 建立一次；管理角色、manifest、字段策略、资源列表、read/manage 回退和标签读取复用，请求结束即消失 |
+| 跨请求 | 当前 `auth_session.cache_*` | 登录、refresh 和普通 Bearer 认证均可使用；路由权限钩子与 GraphQL 也可纯读命中 |
+
+**写入与纯读路径：**
+
+1. `fn::auth::resolve_ngac` 是唯一 writer，只由原生 `AUTHENTICATE` 在会话和 token 校验通过后调用。缓存命中只读；miss 才 BFS 并 UPDATE 当前会话。它的返回值用于认证，不会自动注入 `$request.context`。
+2. `fn::auth::read_ngac` 不执行任何写操作。方法级路由 `PERMISSIONS`、middleware 和 GraphQL 分别调用它；miss 时仍计算正确的实时闭包，只是不持久化，因此权限调用链没有副作用，不经过 middleware 的 GraphQL 也不会沿用失效闭包。
+3. 请求级 L1 从 middleware 才开始：它根据自己的纯读 resolver 结果显式构造 `ctx.user_closure/authz_at`，服务函数随后复用。路由先于 middleware，不能读取这个尚未建立的 ctx；正常请求中两者复用 AUTHENTICATE 已维护的 L2，因而都不再做用户 BFS。若图在认证后发生竞态变化，各自 miss 时会现场重算，权限正确性不依赖上下文传递或 middleware 写缓存。
+4. resolver 要求 RECORD 调用主体与 `$auth` 会话一致；`auth_session` 的 `PERMISSIONS NONE` 继续阻止任意 SQL 读取或改写会话。`/auth/me` 与 `/auth/sessions` 只返回显式安全投影，不返回 `cache_*` 或内部 `ctx`。
+
+**命中条件与失效：**
+
+- 缓存用户节点必须等于 `$auth.user.node`，generation 必须等于 `authz_cache_state:global.generation`，`cache_valid_until > now`，闭包非空且首元素是当前 user 节点。
+- ASSIGN 的 CREATE/UPDATE/DELETE 会同步递增全局 generation；user/UA/PC 节点删除或 kind 改变也会失效。资源清理事件间接删除 ASSIGN 同样经过这条同步路径。
+- 对缓存闭包内涉及的活跃有限 ASSIGN（边的 `in/out` 均在闭包内）取最早 `until`，用它缩短 `cache_valid_until`；没有更早到期边时以设备 `expires_at` 为界。这是保守边界：即使存在其他永久路径，也只会提前重建，不会延后失效。有限成员关系到期的下一次请求自然 miss，不依赖 TTL worker。
+- 当前设备登出与全设备登出会清空对应会话的全部 `cache_*`。offline 会话即使保留旧原生 grant，也不能复用旧闭包。
+- 当前采用保守的全局 generation：任意 ASSIGN 或关键结构变化都会使所有设备闭包失效。它优先保证正确性，命中率和更细粒度失效不作为权限正确性的前提。
+
+**缓存边界：**只复用用户向上 ASSIGN 闭包。账号/会话/租户状态、路由/行/字段策略、对象 ASSIGN/GOVERN 闭包、活跃 PROHIBIT、活跃 ASSOC、PC 覆盖和最终 allow/deny 都在当前请求实时读取。新增或删除禁止不需要重建用户闭包，也会在下一次决策立即生效。
+
+### 5.3 `check` 决策流程（`fn::ngac::check`）
 
 输入：`user_node: record`、`object_node: record`、`op ∈ {read, write, delete, manage}`。
 
 1. 校验 user/object 节点存在；否则 `no_user_node` / `no_object_node`（fail-closed）。
-2. 计算双方闭包，提取：
+2. 获取已验证的用户闭包（缓存命中或现场计算），并实时计算对象闭包，提取：
    - `user_attributes`：用户侧可达 UA
    - `object_attributes`：对象侧可达 OA（含 object 自身）
    - `required_pcs`：对象侧可达 PC
@@ -273,7 +308,7 @@ up(node) = 从 node 出发沿活跃 assign 与轻量 govern 向上可达的所�
 
 > 设计要点：PC 覆盖不足用于防止“对象被额外挂在更严格 PC 分支下，却只通过父级 OA 的关联访问”。样例中 `oa_acme_restricted` 同时挂在 `oa_acme_general` 与 `pc_acme_restricted` 下：普通成员关联只到 `oa_acme_general`，覆盖 `pc_acme`，缺少 `pc_acme_restricted`，因此被拒；管理员显式关联 `oa_acme_restricted` 时，其关联头 OA 同时可达两个 PC，才能通过。
 
-### 5.3 `explain` 审计
+### 5.4 `explain` 审计
 
 `POST /ngac/explain` 在 `check` 结果基础上返回：
 
@@ -290,7 +325,7 @@ up(node) = 从 node 出发沿活跃 assign 与轻量 govern 向上可达的所�
 
 `explain` 会暴露策略拓扑，因此只有平台超管、对象所属租户管理员或所属集团管理员可以调用；普通用户即使查询自己也会被 403 拒绝。
 
-### 5.4 `graph` 图审计
+### 5.5 `graph` 图审计
 
 `GET /ngac/graph[?tenant=<slug>]` 返回 `nodes`、`external_nodes`、`assign`、`assoc`、`prohibit`、`govern` 及 `counts`/`scope`：
 
@@ -304,7 +339,7 @@ up(node) = 从 node 出发沿活跃 assign 与轻量 govern 向上可达的所�
 
 `/ngac/nodes` 与 `/resources` 列表接口同样受作用域与 NGAC 过滤：平台超管默认看全部（`?tenant=` 可限定租户）；租户管理员默认看本租户 + 所属集团共享范围；集团管理员看本集团范围。
 
-### 5.5 版本历史与审计边界
+### 5.6 版本历史与审计边界
 
 `GET /history/:table/:id[?at=<RFC3339>]` 支持 `resource`、`node`、`assign`、`assoc`、`prohibit`。返回：
 
@@ -322,16 +357,16 @@ up(node) = 从 node 出发沿活跃 assign 与轻量 govern 向上可达的所�
 - `30_auth_authz.surql` 定义 `DEFINE ACCESS app_user ... WITH REFRESH`，access 15 分钟，grant/session 30 天；SIGNUP/SIGNIN 返回 `auth_session`，所以 `$auth` 是稳定会话而非账号资料行。
 - 现有 seed 用户的 `password_hash` 可直接用于原生 SIGNIN；SIGNUP 块使用 Argon2id 哈希密码，先创建 `app_user`、NGAC user node 和默认 `ua_acme_member` ASSIGN，再创建第一条会话。每次 SIGNIN 校验密码后创建独立会话。
 - JS SDK 调用 `signup()` / `signin()`，通过 `auth` 事件跟踪自动续期后的 token 对；业务数据、会话查询和数据库登出调用 Custom API。refresh 只轮换 token/grant，不新增 `auth_session`。
-- HTTP 层先验证原生 Bearer JWT，`AUTHENTICATE` 再校验会话 online/未过期、账号 active 与 access `jti`。首次见到的 jti 表示原生登录或 refresh 刚签发了 token：追加 `{jti, exp, revoked:false}`、清理过期摘要，并更新会话和账号投影的 `last_login_at`；普通 API 请求只校验，不重复更新时间。
-- `POST /auth/logout` 只把 `$auth` 对应的会话置为 `offline`，撤销其未过期 jti，并按其他会话状态重算账号级在线投影。当前设备的 access 与 refresh 立即失效，其他在线设备不受影响。
-- `POST /auth/logout-all` 把 `$auth.user` 下全部会话置为 offline 并撤销各自 jti。其他设备的原生 grant 即使未由当前 SDK 显式 revoke，也会因 AUTHENTICATE 拒绝 offline 会话而不能 refresh。
+- HTTP 层先验证原生 Bearer JWT，`AUTHENTICATE` 再校验会话 online/未过期、账号 active 与 access `jti`。首次见到的 jti 表示原生登录或 refresh 刚签发了 token：追加 `{jti, exp, revoked:false}`、清理过期摘要，并更新会话和账号投影的 `last_login_at`。普通 API 请求不重复更新时间，但会通过 `resolve_ngac` 校验缓存并在失效时重建。
+- `POST /auth/logout` 只把 `$auth` 对应的会话置为 `offline`，撤销其未过期 jti、清空闭包缓存，并按其他会话状态重算账号级在线投影。当前设备的 access 与 refresh 立即失效，其他在线设备不受影响。
+- `POST /auth/logout-all` 把 `$auth.user` 下全部会话置为 offline、撤销各自 jti 并清空闭包缓存。其他设备的原生 grant 即使未由当前 SDK 显式 revoke，也会因 AUTHENTICATE 拒绝 offline 会话而不能 refresh。
 - 两种前端封装都在数据库状态变更后调用原生 `revoke()` 撤销当前 refresh grant，再 `invalidate()` 清理 SDK 连接。重新登录创建新会话，不会复活旧会话或旧 jti；原始 access/refresh token 永不入库。
 
 ### 6.2 Bearer 传输与 grant 运维
 
 Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 层先完成认证，`AUTHENTICATE` 和 middleware 再使用 `$auth` 对应的 `auth_session` 及其 `$auth.user` 账号，不会把原始 token 当业务数据保存。
 
-- `GET /auth/me` 返回 `context`、安全投影后的 `user`、当前 `session` 与 `routes`；账号和会话投影只包含各自必要的 `login_state`、`last_login_at` 等字段，不暴露 `auth_tokens` 或密码哈希。
+- `GET /auth/me` 返回公开 `context`、安全投影后的 `user`、当前 `session` 与 `routes`；账号和会话投影只包含必要字段，不暴露 `auth_tokens`、密码哈希、`cache_*`、`user_closure` 或 `authz_at`。
 - `GET /auth/sessions` 只查询 `$auth.user` 的会话，按创建时间倒序返回脱敏 DTO，并标记 `current` 与 `active`，不能跨账号枚举。
 - 原生 grant 的清理和撤销通过 SurrealDB `ACCESS ... PURGE` / `ACCESS ... REVOKE` 运维语句处理；前端只调用 SDK `revoke()`，不接触这些管理语句。
 - `fn::mw::auth` 校验会话、账号 active/node/tenant 并建立 NGAC 上下文；`AUTHENTICATE` 负责会话 online/offline、会话过期和 jti 撤销，职责互不替代。
@@ -352,12 +387,14 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
   "tenant_slug": "acme",
   "tenant_name": "Acme Corp",
   "group_id": "group:nova",
-  "platform_admin": false
+  "platform_admin": false,
+  "user_closure": ["node:u_alice", "node:ua_acme_member", "..."],
+  "authz_at": "2026-12-26T00:00:00Z"
 }
 ```
 
-- `/auth/me` 返回上述 `context`、安全投影后的 `user` 和当前 `session`；身份上下文由 `$auth`、`$auth.user` 和数据库当前记录生成，`session_id` 与 `user_id` 分离。
-- `platform_admin` 每次都从 NGAC 图实时计算：`user_node` 是否通过活跃 assign 边可达 `node:ua_platform_superadmin`，不依赖可伪造的 token claim。
+- 上述 JSON 是 middleware 的内部请求上下文。`/auth/me` 对 `context` 使用显式公开投影，只返回账号、租户和角色等安全字段；`user_closure` 与 `authz_at` 仅供数据库内部服务函数使用。
+- `platform_admin` 从当前有效的 `user_closure` 判断是否可达 `node:ua_platform_superadmin`；generation/到期失效规则见 §5.2，不依赖可伪造的 token claim。
 - `X-Tenant` 请求头可切换当前租户作用域（默认使用用户 `home_tenant`）；租户不存在/被停用会在中间件直接 403；但具体数据访问仍会经过各接口的 NGAC/管理权限检查，不能仅靠切换 header 越权。
 
 ## 7. 管理权限：同样由 NGAC 图派生
@@ -471,23 +508,24 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 
 - 资源必须指定一个 `kind = "oa"` 的治理 OA 节点。
 - 租户资源：OA 必须属于同一租户；集团资源（`tenant = NONE`）：OA 必须是同一集团的集团级 OA（`tenant = NONE AND group = 目标集团`）。
-- 创建权限：`can_manage_node(ctx, oa_node)`（平台超管/对应租户或集团管理员）**或** NGAC `fn::resource::can_write(ctx.user_node, oa_node)`（对 OA 的 write/manage 允许）。因此普通成员若对 OA 有 write 权限也可以创建资源，但不能删除（除非有 delete/manage）。
-- 列表不返回未授权资源：`resource_list` 先按作用域取候选，再对每条资源调用 `fn::resource::can_read`（`read` 或 `manage`）。
+- 创建权限：`can_manage_node(ctx, oa_node)`（平台超管/对应租户或集团管理员）**或** NGAC `fn::resource::can_write_ctx(ctx, oa_node)`（对 OA 的 write/manage 允许）。因此普通成员若对 OA 有 write 权限也可以创建资源，但不能删除（除非有 delete/manage）。
+- 列表不返回未授权资源：`resource_list` 先按作用域取候选，再对每条资源调用 `fn::resource::can_read_ctx`（`read` 或 `manage`）；同一资源的 read 与 manage 回退共享请求闭包，对象和策略边仍实时读取。
 
 ### 8.4 同步事件、缓存与版本存储
 
-`15_events.surql` 包含 1 个历史捕获函数和 8 个同步事件：
+`15_events.surql` 包含历史捕获、缓存 generation 递增两个函数和 8 个同步事件：
 
 | 事件 | 职责 |
 | --- | --- |
 | `resource_bootstrap` | CREATE resource 后创建 object 与 `object -> govern -> oa` |
 | `resource_sync_node` | 标题/类型变化同步 object 投影 |
 | `resource_cleanup` | 删除资源的三类策略边、govern 和 object |
-| `node_change_event` | 捕获 node CREATE/UPDATE/DELETE |
+| `node_change_event` | 捕获 node CREATE/UPDATE/DELETE；user/UA/PC 删除或 kind 变化同步失效用户闭包 |
 | `resource_change_event` | 捕获 resource CREATE/UPDATE/DELETE |
-| `assign_change_event` / `assoc_change_event` / `prohibit_change_event` | 捕获三类策略边变更 |
+| `assign_change_event` | 捕获 ASSIGN 变更，并在 CREATE/UPDATE/DELETE 后同步推进全局 generation |
+| `assoc_change_event` / `prohibit_change_event` | 捕获允许/禁止变更；不推进用户闭包 generation，因为最终决策实时读取这些边 |
 
-所有授权关键事件均保持默认同步语义，没有使用 `ASYNC`；API 成功即表示图联动和时间线已在同一事务中完成。版本历史必须启动 `surrealkv://...?versioned=true&retention=90d`；SurrealDB 4.0.0 的 memory/SurrealMX 不提供本实现所需的 `VERSION` 读取。`retention=90d` 让 SurrealKV 在 compaction 时回收超过 90 天的历史版本，`0` 表示永久保留；它不是普通表 TTL，也不会自动删除 `change_event` 行。内联配置只优化常见低/中度节点的局部访问，超桶自动回退，不保证每次查询都命中缓存，也不等于全局性能基准。
+所有授权关键事件均保持默认同步语义，没有使用 `ASYNC`；API 成功即表示图联动、时间线和需要的缓存失效已在同一事务中完成。缓存没有固定短 TTL，也不依赖后台清理保证权限正确。版本历史必须启动 `surrealkv://...?versioned=true&retention=90d`；SurrealDB 4.0.0 的 memory/SurrealMX 不提供本实现所需的 `VERSION` 读取。`retention=90d` 让 SurrealKV 在 compaction 时回收超过 90 天的历史版本，`0` 表示永久保留；它不是普通表 TTL，也不会自动删除 `change_event` 行。内联配置只优化常见低/中度节点的局部访问，超桶自动回退，不保证每次查询都命中缓存，也不等于全局性能基准。
 
 ### 8.5 GraphQL 只读层
 
@@ -498,20 +536,20 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 | 项目 | 实现 |
 | --- | --- |
 | Schema 白名单 | `DEFINE CONFIG OVERWRITE GRAPHQL TABLES INCLUDE gql_resource, gql_node, gql_entity_tag FUNCTIONS NONE` |
-| 调用者上下文 | `fn::gql::ctx()` 只从 `$auth` 重建 `user_id / user_node / tenant_id / group_id / platform_admin`，拒绝 disabled 账号、无 NGAC node 账号和 suspended 租户 |
-| 资源行 | `fn::gql::can_read_resource` → `fn::resource::can_read`（read 或 manage） |
+| 调用者上下文 | `fn::gql::principal()` / `fn::gql::ctx()` 只从 `$auth` 重建账号与租户字段，并通过纯读 `fn::auth::read_ngac` 携带 `user_closure / authz_at`；拒绝 disabled 账号、无 NGAC node 账号和 suspended 租户 |
+| 资源行 | `fn::gql::can_read_resource` → `fn::resource::can_read_ctx`（read 或 manage），复用 principal 闭包 |
 | 策略节点行 | 自身 node 直通；其余 `fn::authz::can_read_policy_node`（平台超管 / 租户管理员审计范围 / 集团管理员） |
-| 标签行 | `fn::gql::can_read_entity` → `fn::tag::can_read` |
+| 标签行 | `fn::gql::can_read_entity` → `fn::tag::can_read_ctx`，复用 principal 闭包 |
 | 投影形态 | record 引用与时间戳在视图中转成字符串，GraphQL 类型保持标量，客户端无需解析 record |
 
 两条实现细节：
 
-1. **视图权限里的函数仍按定义者上下文执行**。基础表保持 `PERMISSIONS NONE`，但权限表达式调用的 `fn::*` 属于已定义函数，能继续遍历 `node / assign / assoc / prohibit / govern`；客户端直接 `SELECT * FROM node` 得到空集。这是把 NGAC 判定放进行级权限的前提，`scripts/graphql_test.py` 会同时验证"能看到该看的"和"看不到不该看的"。
+1. **视图权限里的函数仍按定义者上下文执行**。基础表保持 `PERMISSIONS NONE`，但权限表达式调用的 `fn::*` 属于已定义函数，能继续遍历 `node / assign / assoc / prohibit / govern`；客户端直接 `SELECT * FROM node` 得到空集。这是把 NGAC 判定放进行级权限的前提。权限调用链必须无副作用，所以这里只调用 `read_ngac`，缓存 UPDATE 由原生 `AUTHENTICATE` 完成；RECORD 用户直接经任意 `/sql` 调用 resolver 仍会失败关闭，不能借此读写 `auth_session`。`scripts/graphql_test.py` 会同时验证"能看到该看的"、"看不到不该看的"以及跨会话缓存隔离。
 2. **视图行 id 是 `<view_table>:<source_key>`**，因此不能拿 `$this.id` 直接当源记录；`fn::gql::node_from_view` 用 `record::id()` 取回 key 再重建 `node:<key>`，`$this.node` / `$this.entity` 这类投影字段则直接归一化为 record。
 
 **运行时前提**：4.0 把 `/graphql` 计入 record 用户的可执行查询能力。`--deny-arbitrary-query record,guest`（加固预设）下 record 用户访问 `/graphql` 返回 `403 The HTTP route 'graphql' is forbidden`；要开放只读查询需改成 `--deny-arbitrary-query guest`（只读查询预设）。基础表的 `PERMISSIONS NONE` 始终拦住直接读表。由于高权限 `ext::ngac_ddl` 不应与 RECORD 任意 `/sql` 共存，GraphQL 只读验证实例不安装该扩展，也不承担 DDL 管理；但导入包含 `ext::` 函数体的框架仍需 `--allow-experimental surrealism` 打开解析能力，无需 bucket、BINDINGS 或 `--allow-net`。CI 用独立的 `graphql` 作业在 18003 验证查询，加固作业仍验证"客户端只能走 Custom API"的边界。
 
-**成本**：行级谓词按行求值。`gql_resource` 使用轻量 `fn::gql::principal()`，只重建当前用户与 user node，不再为每行计算用不到的 `platform_admin` 闭包；`gql_node` 和 `gql_entity_tag` 因管理角色判断继续使用完整 `fn::gql::ctx()`。视图查询应配合 `where` / `limit` / 游标分页，不建议无过滤全量拉取。
+**成本**：行级谓词按行求值。`gql_resource` 与 `gql_entity_tag` 使用 `fn::gql::principal()`，`gql_node` 使用完整 `fn::gql::ctx()`；三者都复用会话级用户闭包，避免每行重复用户 BFS，但仍需读取 principal 并实时判断对象和策略边。视图查询应配合 `where` / `limit` / 游标分页，不建议无过滤全量拉取。缓存减少图遍历，不消除行级权限求值成本。
 
 ### 8.6 原生类型（`DEFINE TYPE`）与唯一 WASM 执行通道
 

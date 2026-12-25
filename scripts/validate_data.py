@@ -155,13 +155,33 @@ def main() -> int:
     session_fields = sql("(INFO FOR TABLE auth_session).fields;")[0] or {}
     account_fields = sql("(INFO FOR TABLE app_user).fields;")[0] or {}
     check("auth_session" in table_definitions
-          and {"user", "login_state", "last_login_at", "expires_at", "logout_at", "auth_tokens", "created_at"} <= set(session_fields)
+          and {"user", "login_state", "last_login_at", "expires_at", "logout_at", "auth_tokens", "created_at",
+               "cache_user_node", "cache_closure", "cache_generation", "cache_built_at", "cache_valid_until"} <= set(session_fields)
           and "auth_tokens" not in account_fields and "auth_session" in app_user_access
           and "PERMISSIONS NONE" in table_definitions.get("auth_session", "")
           and "CHANGEFEED" not in table_definitions.get("auth_session", ""),
           "native access returns closed auth_session rows without token-history retention",
           {"session_fields": sorted(session_fields), "account_fields": sorted(account_fields),
            "session_table": table_definitions.get("auth_session")})
+    cache_states = sql("SELECT * FROM authz_cache_state;")[0] or []
+    check(len(cache_states) == 1 and cache_states[0].get("id") == "authz_cache_state:global"
+          and isinstance(cache_states[0].get("generation"), int)
+          and "PERMISSIONS NONE" in table_definitions.get("authz_cache_state", "")
+          and "CHANGEFEED" not in table_definitions.get("authz_cache_state", ""),
+          "one closed generation row coordinates cross-request closure invalidation", cache_states)
+    functions = db_info.get("functions", {})
+    read_resolver = functions.get("auth::read_ngac", "")
+    check(not any(word in read_resolver.upper() for word in ("UPDATE", "DELETE", "CREATE", "RELATE", "UPSERT"))
+          and "fn::auth::resolve_ngac" not in read_resolver
+          and "$auth != NONE AND $login_session.id != $auth" in read_resolver
+          and "fn::auth::read_ngac($auth)" in functions.get("route::allow", "")
+          and "fn::auth::read_ngac($login_session)" in functions.get("gql::principal", "")
+          and "fn::auth::read_ngac($login_session)" in functions.get("mw::auth", "")
+          and "fn::auth::resolve_ngac($login_session)" not in functions.get("mw::auth", "")
+          and "fn::auth::resolve_ngac($current_session)" in app_user_access,
+          "AUTHENTICATE owns cache writes while route, middleware and GraphQL stay pure-read",
+          {"route": functions.get("route::allow"), "middleware": functions.get("mw::auth"),
+           "graphql": functions.get("gql::principal")})
     check("INLINE EDGES 128" in table_definitions.get("node", "")
           and "INLINE REFERENCES 64" in table_definitions.get("node", ""),
           "node enables inline edge and reference caches", table_definitions.get("node"))

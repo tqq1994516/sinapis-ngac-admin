@@ -45,31 +45,35 @@ DEFINE FUNCTION OVERWRITE fn::route::policy($key: string) -> option<object> {
   RETURN array::first(SELECT * FROM route_policy WHERE key = $key LIMIT 1);
 };
 
--- Role ladder shared by route policies and field policies.
-DEFINE FUNCTION OVERWRITE fn::policy::role_ok($user_node: option<record>, $home_tenant: option<record>, $home_group: option<record>, $mode: string) -> bool {
+-- Role ladder shared by route policies and field policies. The complete internal
+-- context is passed so every role check in a response reuses one user closure.
+DEFINE FUNCTION OVERWRITE fn::policy::role_ok($ctx: object, $mode: string) -> bool {
   IF $mode = "authenticated" OR $mode = "public" OR $mode = "" {
     RETURN true;
   };
   IF $mode = "never" OR $mode = "none" {
     RETURN false;
   };
-  IF $user_node = NONE OR !type::is_record($user_node) OR !record::exists($user_node) {
+  IF $ctx.user_node = NONE OR !type::is_record($ctx.user_node) OR !record::exists($ctx.user_node) {
     RETURN false;
   };
   IF $mode = "platform" {
-    RETURN fn::ngac::is_member($user_node, type::record("node", "ua_platform_superadmin"));
+    IF type::is_array($ctx.user_closure) {
+      RETURN node:ua_platform_superadmin IN $ctx.user_closure;
+    };
+    RETURN fn::ngac::is_member($ctx.user_node, node:ua_platform_superadmin);
   };
   IF $mode = "tenant_admin" {
-    IF $home_tenant = NONE {
+    IF $ctx.tenant_id = NONE {
       RETURN false;
     };
-    RETURN fn::authz::is_tenant_admin({ user_node: $user_node }, $home_tenant);
+    RETURN fn::authz::is_tenant_admin($ctx, $ctx.tenant_id);
   };
   IF $mode = "group_admin" {
-    IF $home_group = NONE {
+    IF $ctx.group_id = NONE {
       RETURN false;
     };
-    RETURN fn::authz::is_group_admin({ user_node: $user_node }, $home_group);
+    RETURN fn::authz::is_group_admin($ctx, $ctx.group_id);
   };
   RETURN false;
 };
@@ -88,13 +92,24 @@ DEFINE FUNCTION OVERWRITE fn::route::allow($key: string) -> bool {
     RETURN false;
   };
   LET $user = SELECT * FROM ONLY $auth.user;
+  IF $user = NONE OR $user.node = NONE {
+    RETURN false;
+  };
+  LET $resolved = fn::auth::read_ngac($auth);
+  LET $role_ctx = {
+    user_node: $user.node,
+    tenant_id: $user.tenant,
+    group_id: $user.group,
+    user_closure: $resolved.closure,
+    authz_at: $resolved.at
+  };
   IF $p.mode = "ngac" {
-    IF $p.node = NONE OR $p.op = NONE OR $user = NONE {
+    IF $p.node = NONE OR $p.op = NONE {
       RETURN false;
     };
-    RETURN fn::ngac::check($user.node, $p.node, $p.op).allowed = true;
+    RETURN fn::ngac::check_with_context($role_ctx, $p.node, $p.op).allowed = true;
   };
-  RETURN fn::policy::role_ok($user.node, $user.tenant, $user.group, $p.mode);
+  RETURN fn::policy::role_ok($role_ctx, $p.mode);
 };
 
 -- Evaluate an already-fetched policy for the manifest. This avoids repeating the
@@ -104,9 +119,9 @@ DEFINE FUNCTION OVERWRITE fn::route::manifest_allow($ctx: object, $p: object) ->
     IF $p.node = NONE OR $p.op = NONE OR $ctx.user_node = NONE {
       RETURN false;
     };
-    RETURN fn::ngac::check($ctx.user_node, $p.node, $p.op).allowed = true;
+    RETURN fn::ngac::check_with_context($ctx, $p.node, $p.op).allowed = true;
   };
-  RETURN fn::policy::role_ok($ctx.user_node, $ctx.tenant_id, $ctx.group_id, $p.mode);
+  RETURN fn::policy::role_ok($ctx, $p.mode);
 };
 
 -- The manifest the browser router consumes: only the keys this caller may use.
@@ -170,7 +185,7 @@ DEFINE FUNCTION OVERWRITE fn::row::visible_with_strategy($ctx: object, $strategy
     RETURN fn::row::scope_match($ctx, $row);
   };
   IF $row.node != NONE AND type::is_record($row.node) AND record::exists($row.node) {
-    RETURN fn::resource::can_read($ctx.user_node, $row.node);
+    RETURN fn::resource::can_read_ctx($ctx, $row.node);
   };
   RETURN fn::row::scope_match($ctx, $row);
 };
@@ -210,7 +225,7 @@ DEFINE FIELD IF NOT EXISTS updated_at ON field_policy TYPE datetime DEFAULT time
 DEFINE INDEX IF NOT EXISTS field_policy_target ON field_policy FIELDS table_name, field UNIQUE;
 
 DEFINE FUNCTION OVERWRITE fn::field::role_ok($ctx: object, $role: string) -> bool {
-  RETURN fn::policy::role_ok($ctx.user_node, $ctx.tenant_id, $ctx.group_id, $role);
+  RETURN fn::policy::role_ok($ctx, $role);
 };
 
 -- Apply an already-evaluated set of blocked fields to one response object.

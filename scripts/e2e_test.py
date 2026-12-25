@@ -1522,6 +1522,180 @@ def main() -> int:
           and manual_failed[0].get("error") == "extension_missing_spec",
           "missing spec is recorded without invoking the extension", manual_failed)
 
+    # ------------------------------------------------------------------ NGAC closure cache
+    section("NGAC session closure cache is reusable, bounded and immediately invalidated")
+    from datetime import datetime, timedelta, timezone
+
+    status, payload = login("alice", "Password#123")
+    cache_alice = access_from_signin(payload)
+    cache_sessions = raw_sql(
+        "SELECT id, cache_closure, cache_generation, cache_built_at, cache_valid_until "
+        "FROM auth_session WHERE user = app_user:alice ORDER BY created_at DESC LIMIT 1;",
+        as_root=True,
+    )[0].get("result") or []
+    cache_session = cache_sessions[0] if cache_sessions else {}
+    cache_session_id = str(cache_session.get("id", ""))
+    cache_session_key = cache_session_id.split(":", 1)[-1]
+    check(status == 200 and bool(cache_alice) and bool(cache_session.get("cache_built_at"))
+          and cache_session.get("cache_closure", [None])[0] == "node:u_alice",
+          "native signin creates the device session and its initial user closure", cache_session)
+
+    def session_cache() -> dict:
+        rows = raw_sql(
+            "SELECT id, login_state, cache_user_node, cache_closure, cache_generation, "
+            "cache_built_at, cache_valid_until FROM auth_session "
+            f"WHERE id = type::record('auth_session', '{cache_session_key}') LIMIT 1;",
+            as_root=True,
+        )[0].get("result") or []
+        return rows[0] if rows else {}
+
+    def cache_generation() -> int:
+        value = raw_sql(
+            "RETURN (SELECT generation FROM ONLY authz_cache_state:global).generation;",
+            as_root=True,
+        )[0].get("result")
+        return value if isinstance(value, int) else -1
+
+    def cache_time(value: str) -> datetime:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    status, payload = api("GET", "/auth/me", token=cache_alice)
+    public_context = data_of(payload).get("context", {})
+    public_session = data_of(payload).get("session", {})
+    internal_fields = {"user_closure", "authz_at", "cache_closure", "cache_generation",
+                       "cache_built_at", "cache_valid_until", "cache_user_node"}
+    check(status == 200 and public_context.get("session_id") == cache_session_id
+          and not (internal_fields & set(public_context))
+          and not (internal_fields & set(public_session)),
+          "identity and session DTOs expose no internal graph cache", payload)
+
+    first_cache = session_cache()
+    status, _ = api("GET", "/auth/me", token=cache_alice)
+    second_cache = session_cache()
+    check(status == 200 and first_cache.get("cache_built_at")
+          and first_cache.get("cache_built_at") == second_cache.get("cache_built_at")
+          and first_cache.get("cache_closure") == second_cache.get("cache_closure"),
+          "a valid cross-request hit is read-only and does not rebuild the closure",
+          {"first": first_cache, "second": second_cache})
+    check(second_cache.get("cache_generation") == cache_generation()
+          and second_cache.get("cache_user_node") == "node:u_alice",
+          "a cached closure is pinned to the user node and current generation", second_cache)
+
+    # The pre-middleware route hook uses the same session cache without writes.
+    cache_super = superadmin
+    me_status, payload = api("GET", "/auth/me", token=cache_super)
+    super_session_id = data_of(payload).get("context", {}).get("session_id", "")
+    super_key = str(super_session_id).split(":", 1)[-1]
+
+    def super_cache() -> dict:
+        rows = raw_sql(
+            "SELECT cache_built_at, cache_closure FROM auth_session "
+            f"WHERE id = type::record('auth_session', '{super_key}') LIMIT 1;",
+            as_root=True,
+        )[0].get("result") or []
+        return rows[0] if rows else {}
+
+    super_before = super_cache()
+    route_status, _ = api("GET", "/admin/routes", token=cache_super)
+    super_after = super_cache()
+    check(me_status == 200 and route_status == 200
+          and super_before.get("cache_built_at") == super_after.get("cache_built_at"),
+          "the pre-middleware platform route hook reuses the pure-read session cache",
+          {"before": super_before, "after": super_after})
+
+    # ASSIGN topology invalidates all sessions synchronously through generation.
+    cache_node = f"ua_cache_now_{run}"
+    status, payload = api("POST", "/ngac/nodes", {"kind": "ua", "id": cache_node, "name": "Cache now"}, carol)
+    generation_before = cache_generation()
+    status, payload = api("POST", "/ngac/assign", {
+        "in": "node:u_alice", "out": f"node:{cache_node}", "reason": "cache invalidation",
+    }, carol)
+    cache_assign = data_of(payload).get("id")
+    generation_after = cache_generation()
+    check(status == 201 and generation_after > generation_before,
+          "ASSIGN creation synchronously advances the global cache generation",
+          {"before": generation_before, "after": generation_after, "response": payload})
+    api("GET", "/auth/me", token=cache_alice)
+    invalidated = session_cache()
+    check(invalidated.get("cache_generation") == generation_after
+          and f"node:{cache_node}" in invalidated.get("cache_closure", [])
+          and invalidated.get("cache_built_at") != first_cache.get("cache_built_at"),
+          "the next authenticated request rebuilds with the new ASSIGN membership", invalidated)
+
+    # PROHIBIT is a live decision input: no generation bump or closure rebuild is needed.
+    live_built_at = invalidated.get("cache_built_at")
+    live_generation = cache_generation()
+    status, payload = api("POST", "/ngac/prohibit", {
+        "in": "node:ua_acme_finance", "out": "node:oa_acme_salary", "ops": ["read"],
+        "reason": "live cache decision test",
+    }, carol)
+    live_prohibit = data_of(payload).get("id")
+    check(status == 201 and cache_generation() == live_generation,
+          "PROHIBIT changes do not invalidate unrelated user-closure snapshots", payload)
+    status, payload = api("POST", "/ngac/check", {"object": "node:obj_acme_salary", "op": "read"}, cache_alice)
+    check(status == 200 and data_of(payload).get("allowed") is False
+          and data_of(payload).get("reason") == "prohibition"
+          and session_cache().get("cache_built_at") == live_built_at,
+          "a new prohibition denies immediately even while the user closure stays cached", payload)
+    if isinstance(live_prohibit, str):
+        api("DELETE", f"/ngac/prohibit/{live_prohibit.split(':', 1)[1]}", token=carol)
+    status, payload = api("POST", "/ngac/check", {"object": "node:obj_acme_salary", "op": "read"}, cache_alice)
+    check(status == 200 and data_of(payload).get("allowed") is True
+          and session_cache().get("cache_built_at") == live_built_at,
+          "removing the prohibition restores access without waiting for a cache TTL", payload)
+
+    if isinstance(cache_assign, str):
+        generation_before = cache_generation()
+        api("DELETE", f"/ngac/assign/{cache_assign.split(':', 1)[1]}", token=carol)
+        generation_after = cache_generation()
+        api("GET", "/auth/me", token=cache_alice)
+        removed = session_cache()
+        check(generation_after > generation_before
+              and removed.get("cache_generation") == generation_after
+              and f"node:{cache_node}" not in removed.get("cache_closure", []),
+              "ASSIGN deletion removes the membership on the very next request", removed)
+    generation_before = cache_generation()
+    status, payload = api("DELETE", f"/ngac/nodes/{cache_node}", token=carol)
+    check(status == 200 and cache_generation() > generation_before,
+          "deleting a structural UA also invalidates cached closures", payload)
+
+    # A finite ASSIGN bounds validity even without another edge event.
+    expiry_node = f"ua_cache_exp_{run}"
+    api("POST", "/ngac/nodes", {"kind": "ua", "id": expiry_node, "name": "Cache expiry"}, carol)
+    until_dt = datetime.now(timezone.utc) + timedelta(seconds=6)
+    until_text = until_dt.isoformat().replace("+00:00", "Z")
+    status, payload = api("POST", "/ngac/assign", {
+        "in": "node:u_alice", "out": f"node:{expiry_node}", "until": until_text,
+    }, carol)
+    expiry_assign = data_of(payload).get("id")
+    api("GET", "/auth/me", token=cache_alice)
+    bounded = session_cache()
+    check(status == 201 and bounded.get("cache_valid_until")
+          and cache_time(bounded["cache_valid_until"]) <= until_dt
+          and f"node:{expiry_node}" in bounded.get("cache_closure", []),
+          "the nearest finite ASSIGN expiration bounds cache validity", bounded)
+    time.sleep(max(0.0, (until_dt - datetime.now(timezone.utc)).total_seconds()) + 0.4)
+    api("GET", "/auth/me", token=cache_alice)
+    expired = session_cache()
+    check(f"node:{expiry_node}" not in expired.get("cache_closure", [])
+          and expired.get("cache_built_at") != bounded.get("cache_built_at"),
+          "a finite membership disappears at expiry without a cleanup worker", expired)
+    if isinstance(expiry_assign, str):
+        api("DELETE", f"/ngac/assign/{expiry_assign.split(':', 1)[1]}", token=carol)
+    api("DELETE", f"/ngac/nodes/{expiry_node}", token=carol)
+
+    # Logout both rejects the token and releases the cached graph snapshot.
+    api("GET", "/auth/me", token=cache_alice)
+    status, payload = api("POST", "/auth/logout", {}, cache_alice)
+    logged_out = session_cache()
+    check(status == 200 and logged_out.get("login_state") == "offline"
+          and logged_out.get("cache_closure") == []
+          and logged_out.get("cache_generation") is None
+          and logged_out.get("cache_valid_until") is None,
+          "current-device logout clears the session cache", logged_out)
+    status, payload = api("GET", "/auth/me", token=cache_alice)
+    check(status == 401, "an offline session cannot reuse its former cached authorization", payload)
+
     # ------------------------------------------------------------------ summary
     print(f"\n==== RESULT: {PASSED} passed, {FAILED} failed ====")
     return 0 if FAILED == 0 else 1

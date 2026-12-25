@@ -446,7 +446,7 @@ DEFINE FUNCTION OVERWRITE fn::tag::can_read($ctx: object, $entity: record) -> bo
   LET $scope = fn::tag::scope($entity);
   IF string::starts_with($name, "resource:") {
     LET $resource = SELECT * FROM ONLY $entity;
-    IF fn::resource::can_read($ctx.user_node, $resource.node) {
+    IF fn::resource::can_read_ctx($ctx, $resource.node) {
       RETURN true;
     };
   };

@@ -26,6 +26,7 @@ flowchart TB
         API["DEFINE API<br/>方法级 PERMISSIONS + Middleware"]
         SERVICE["fn::* 数据库服务<br/>CRUD · Search · Tags · History · Admin"]
         POLICY["统一权限判定<br/>route_policy · row_scope · field_policy<br/>NGAC check / explain"]
+        CACHE["NGAC 两级用户闭包缓存<br/>request.context + auth_session<br/>generation + 最近 ASSIGN 到期"]
         GRAPH[("NGAC 策略图<br/>node · assign · assoc · prohibit · govern")]
         DATA[("组织与业务数据<br/>group · tenant · app_user · auth_session · resource<br/>tag_type · entity_tag")]
         AUTO["同步 EVENT + CHANGEFEED<br/>资源节点联动 · change_event 时间线"]
@@ -33,13 +34,16 @@ flowchart TB
         DDL["type_ddl 申请与审批<br/>同步结果 · 失败回执 · 幂等重试"]
 
         AUTH -->|"认证后的 $auth + $auth.user"| API
+        AUTH -->|"命中复用 / 失效重建"| CACHE
         API --> SERVICE
         API --> POLICY
         SERVICE --> POLICY
-        POLICY --> GRAPH
+        CACHE -->|"纯读用户闭包"| POLICY
+        POLICY -->|"实时对象、禁止、关联与 PC 覆盖"| GRAPH
         SERVICE -->|"读写"| DATA
         DATA -->|"数据变更触发"| AUTO
         AUTO -->|"资源联动与时间线"| DATA
+        AUTO -->|"ASSIGN / 结构变化递增 generation"| CACHE
         GRAPH --> HISTORY
         DATA --> HISTORY
         SERVICE -->|"结构化类型申请 / 审批"| DDL
@@ -71,12 +75,12 @@ flowchart TB
     classDef store fill:#dcfce7,stroke:#16a34a,color:#14532d;
     classDef extension fill:#ffedd5,stroke:#ea580c,color:#7c2d12;
     class SDK,HTTP,AUTH,API,GQL,GQLPOLICY entry;
-    class SERVICE,POLICY,AUTO,DDL policy;
+    class SERVICE,POLICY,CACHE,AUTO,DDL policy;
     class GRAPH,DATA,HISTORY store;
     class WASM,NATIVE extension;
 ```
 
-核心边界：**JS SDK 负责原生注册、登录、续期和 grant 撤销；业务、会话查询与数据库登出统一经过 Custom API。每次登录创建一条 `auth_session`，原生 token 身份稳定指向该会话，业务账号由 `session.user` 关联；当前设备与全设备登出分别控制。基础表不直接暴露，GraphQL 只提供独立只读视图，运行时类型 DDL 只能经 Surrealism 扩展同步执行。**
+核心边界：**JS SDK 负责原生注册、登录、续期和 grant 撤销；业务、会话查询与数据库登出统一经过 Custom API。每次登录创建一条 `auth_session`，原生 token 身份稳定指向该会话，业务账号由 `session.user` 关联；当前设备与全设备登出分别控制。用户向上闭包在请求上下文与设备会话中两级复用，ASSIGN 或结构变化同步失效，最终 ASSOC/PROHIBIT 决策仍逐次实时计算。基础表不直接暴露，GraphQL 只提供独立只读视图，运行时类型 DDL 只能经 Surrealism 扩展同步执行。**
 
 ## 目录结构
 
@@ -84,12 +88,12 @@ flowchart TB
 .
 ├── framework/surql/
 │   ├── 00_bootstrap.surql          # namespace / database 初始化
-│   ├── 10_schema.surql             # 表、字段、索引、LIGHTWEIGHT 与 INLINE 缓存
+│   ├── 10_schema.surql             # 表、字段、索引、INLINE 配置与会话闭包缓存
 │   ├── 12_tag_schema.surql         # 类型、标签、接口与实体标签关系
-│   ├── 15_events.surql             # 同步资源生命周期事件与 change_event 时间线
-│   ├── 20_ngac_core.surql          # NGAC 闭包、决策、explain 核心函数
+│   ├── 15_events.surql             # 同步资源事件、change_event 与缓存 generation 失效
+│   ├── 20_ngac_core.surql          # NGAC 闭包、上下文决策、实时 check 与 explain
 │   ├── 25_tag_core.surql           # 标签 Schema/递归值校验、权限与 selector
-│   ├── 30_auth_authz.surql         # RECORD access、auth_session、$auth middleware、权限辅助
+│   ├── 30_auth_authz.surql         # RECORD access、缓存 resolver、AUTHENTICATE 与 middleware
 │   ├── 34_policy.surql             # 路由 / 行 / 字段三层策略表与库内校验函数
 │   ├── 40_api_services_auth.surql  # 身份、会话列表、当前设备与全设备登出
 │   ├── 41_api_services_ngac.surql  # check / explain / graph、节点与策略边 CRUD
@@ -130,10 +134,11 @@ flowchart TB
 
 - **原生认证与多设备会话**：`DEFINE ACCESS app_user ON DATABASE TYPE RECORD ... WITH REFRESH` 的 SIGNUP/SIGNIN 返回 `auth_session`；JS SDK 负责注册、登录、token 恢复与续期、`revoke()` 和 `invalidate()`。每次登录创建独立会话，原生 access JWT 的 `ID` 与 refresh grant subject 都稳定指向该会话；`auth_session` 保存设备级状态、到期/退出时间和未过期 access jti 摘要，`app_user` 保存账号资料及在线状态投影，不保存原始 token。
 - **Custom API 与分级即时登出**：所有受保护请求使用 `Authorization: Bearer <原生JWT>`，middleware 只信任 `$auth` 并通过 `$auth.user` 获取账号。`POST /auth/logout` 只退出当前会话，`POST /auth/logout-all` 退出账号全部会话；offline 会话的 access 与 refresh 都立即被拒绝，其他在线设备不受影响。前端封装随后撤销当前 refresh grant 并清理 SDK 连接。
-- **原生身份与会话接口**：`GET /auth/me` 返回账号安全投影、当前 session 安全投影和 NGAC 上下文；`GET /auth/sessions` 只返回本账号的脱敏会话列表并标记 `current/active`；`GET /auth/routes` 返回当前调用者的页面和接口清单。密码哈希与 jti 摘要均不暴露。
+- **原生身份与会话接口**：`GET /auth/me` 返回账号安全投影、当前 session 安全投影和公开 NGAC 上下文；`GET /auth/sessions` 只返回本账号的脱敏会话列表并标记 `current/active`；`GET /auth/routes` 返回当前调用者的页面和接口清单。密码哈希、jti 摘要、内部用户闭包及缓存元数据均不暴露。
 - **数据驱动的三层策略**：`route_policy`（`api:<method>:<path>` / `ui:<screen>`，mode 可为 authenticated / platform / tenant_admin / group_admin / ngac / never）由 `DEFINE API ... FOR <method> PERMISSIONS WHERE fn::route::allow('<key>')` 在每个方法上执裁；`row_scope`（ngac / tenant / all / none）决定服务函数的行范围；`field_policy`（read_role + mask/hide、write_role=none → `403 field_forbidden`）决定列掩码与可写性。三者都是表数据，改一行即生效，无需重启或部署。
 - **前端零硬编码路由**：`GET /auth/routes` 返回数据库为当前调用者裁剪出的屏幕清单，前端 `RequireRoute` / `PolicyGate` 只渲染清单里的页面与区块，直接输入 URL 也会落到「无权限」面板；导航项同样来自清单。
 - **NGAC 鉴权**：PC / UA / OA / object 节点与 ASSIGN / ASSOC / PROHIBIT 三类边；支持永久和有限期授权/禁止。普通 `check()` 只返回精简决策，`explain()` 才计算完整闭包与阻塞证据；递归共享统一时间戳，PC 覆盖使用一次多源 BFS。
+- **两级用户闭包缓存**：middleware 建立 `request.context.ctx.user_closure`，供同一次请求的服务函数复用；每条 `auth_session` 保存跨请求的用户节点、闭包、generation、构建时间和有效期。只有原生 `AUTHENTICATE` 写缓存，路由、middleware 与 GraphQL 全部使用纯读 resolver；认证阶段的返回值不被当作请求上下文。ASSIGN 和关键结构变化同步递增全局 generation，闭包内有限 ASSIGN 的最早到期与设备会话到期共同约束有效期，登出立即清空。对象闭包、ASSOC、PROHIBIT、PC 覆盖与最终 allow/deny 永远实时计算。
 - **类型化标签**：支持 record、variant、enum、flags、union、list、option、tuple、map、alias；基础标量是 `str / float / bool / datetime / record / range<min,max>`（range 是带上下界的数值），明确不支持 `result`；标签值固定命名类型版本，接口可填默认值，selector 逐条执行实体读权限过滤。
 - **图执行优化**：资源治理使用无属性 `LIGHTWEIGHT govern`；`node` 配置 `INLINE EDGES 128 INLINE REFERENCES 64`，图遍历与 `<~` 反查可命中内联缓存，超容量自动回退索引。
 - **同步事件**：资源创建、标题同步、删除清理由事务内 EVENT 自动完成；策略和资源变更自动写入 `change_event`，不使用非确定性的异步鉴权副作用。
@@ -307,7 +312,7 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 
 - 视图是 `AS SELECT`，只有查询能力；Schema 里的 mutation 只有原生 `signIn` / `signUp`，没有 `create*/update*/delete*`。
 - 基础表仍是 `PERMISSIONS NONE`，不进入 Schema；视图权限表达式里调用的函数保留定义者执行上下文，所以 NGAC 图仍可遍历而客户端读不到图。
-- GraphQL 没有 middleware，`fn::gql::principal()` 校验 `$auth` 对应的 online 会话，并通过 `$auth.user` 重建轻量用户身份；资源行权限不为每行计算用不到的平台超管闭包。需要管理角色的节点和标签视图继续使用完整 `fn::gql::ctx()`，两者都忽略 `X-Tenant`。
+- GraphQL 没有 middleware，`fn::gql::principal()` 校验 `$auth` 对应的 online 会话，通过 `$auth.user` 重建身份，并以纯读 resolver 取得会话闭包；资源和标签行权限复用该闭包，节点视图的管理角色使用完整 `fn::gql::ctx()`。这些路径忽略 `X-Tenant`，缓存 miss 时现场计算但不写库。
 - 4.0.0 的 `FUNCTIONS INCLUDE` 不会把 `fn::*` 投影成字段（仅有函数时 Schema 生成直接失败），因此只读能力用视图表达，而不是函数白名单。
 - 行级谓词仍按行求值；大结果集请配合 `where` / `limit` / 游标分页使用。
 

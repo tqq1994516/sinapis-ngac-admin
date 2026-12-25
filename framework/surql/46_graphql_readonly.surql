@@ -54,13 +54,16 @@ DEFINE FUNCTION OVERWRITE fn::gql::principal() -> option<object> {
   } ELSE {
     $user.group
   };
+  LET $resolved = fn::auth::read_ngac($login_session);
   RETURN {
     user_id: $user.id,
     username: $user.username,
     user_node: $user.node,
     home_tenant: $user.tenant,
     tenant_id: IF $tenant != NONE AND $tenant != NULL { $tenant.id } ELSE { NONE },
-    group_id: $group
+    group_id: $group,
+    user_closure: $resolved.closure,
+    authz_at: $resolved.at
   };
 };
 
@@ -70,10 +73,7 @@ DEFINE FUNCTION OVERWRITE fn::gql::ctx() -> option<object> {
     RETURN NONE;
   };
   RETURN $principal + {
-    platform_admin: fn::ngac::is_member(
-      $principal.user_node,
-      type::record("node", "ua_platform_superadmin")
-    )
+    platform_admin: node:ua_platform_superadmin IN $principal.user_closure
   };
 };
 
@@ -125,7 +125,7 @@ DEFINE FUNCTION OVERWRITE fn::gql::can_read_resource($object_node: any) -> bool 
   IF $node = NONE {
     RETURN false;
   };
-  RETURN fn::resource::can_read($principal.user_node, $node);
+  RETURN fn::resource::can_read_ctx($principal, $node);
 };
 
 DEFINE FUNCTION OVERWRITE fn::gql::can_read_node($view_id: any) -> bool {

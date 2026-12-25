@@ -10,7 +10,20 @@ DEFINE FUNCTION OVERWRITE fn::api::auth_me($req: object) -> object {
   LET $login_session = SELECT id, login_state, last_login_at, expires_at, logout_at, created_at
     FROM ONLY $ctx.session_id;
   RETURN fn::http::ok(200, {
-    context: $ctx,
+    -- Explicit public projection: cached graph IDs and cache metadata stay internal.
+    context: {
+      session_id: $ctx.session_id,
+      user_id: $ctx.user_id,
+      username: $ctx.username,
+      name: $ctx.name,
+      user_node: $ctx.user_node,
+      home_tenant: $ctx.home_tenant,
+      tenant_id: $ctx.tenant_id,
+      tenant_slug: $ctx.tenant_slug,
+      tenant_name: $ctx.tenant_name,
+      group_id: $ctx.group_id,
+      platform_admin: $ctx.platform_admin
+    },
     user: fn::field::project($ctx, "app_user", $user),
     session: $login_session + {
       current: true,
@@ -48,7 +61,12 @@ DEFINE FUNCTION OVERWRITE fn::api::auth_logout($req: object) -> object {
   UPDATE $login_session.id SET
     login_state = "offline",
     logout_at = time::now(),
-    auth_tokens = $revoked;
+    auth_tokens = $revoked,
+    cache_user_node = NONE,
+    cache_closure = [],
+    cache_generation = NONE,
+    cache_built_at = NONE,
+    cache_valid_until = NONE;
   LET $online = SELECT id FROM auth_session
     WHERE user = $ctx.user_id AND login_state = "online" AND expires_at > time::now()
     LIMIT 1;
@@ -72,7 +90,12 @@ DEFINE FUNCTION OVERWRITE fn::api::auth_logout_all($req: object) -> object {
     UPDATE $login_session.id SET
       login_state = "offline",
       logout_at = time::now(),
-      auth_tokens = $revoked;
+      auth_tokens = $revoked,
+      cache_user_node = NONE,
+      cache_closure = [],
+      cache_generation = NONE,
+      cache_built_at = NONE,
+      cache_valid_until = NONE;
   };
   UPDATE $ctx.user_id SET login_state = "offline";
   RETURN fn::http::ok(200, {

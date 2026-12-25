@@ -3,6 +3,16 @@
 -- Authorization-critical work deliberately does not use ASYNC: API success means
 -- the object node, governance edge, cleanup and timeline are already committed.
 
+-- Synchronous invalidation is deliberately narrower than the change history:
+-- only ASSIGN topology and structural user/UA/PC changes invalidate user closures.
+-- ASSOC/PROHIBIT changes do not bump the generation because decisions read them live.
+DEFINE FUNCTION OVERWRITE fn::authz_cache::bump() -> bool {
+  UPDATE authz_cache_state:global SET
+    generation = generation + 1,
+    updated_at = time::now();
+  RETURN true;
+};
+
 DEFINE FUNCTION OVERWRITE fn::history::capture($value: object, $event: string, $table: string) -> any {
   LET $is_edge = $table IN ["assign", "assoc", "prohibit"];
   LET $in_id = IF $is_edge { $value.in } ELSE { NONE };
@@ -119,12 +129,20 @@ DEFINE EVENT OVERWRITE node_change_event ON node
   WHEN $event = "CREATE" OR $event = "UPDATE" OR $event = "DELETE"
   THEN {
     fn::history::capture($value, $event, "node");
+    -- Ordinary name/scope projections do not affect membership. Deleting a
+    -- user/UA/PC, or changing its structural kind, must invalidate immediately.
+    IF ($event = "DELETE" AND $before.kind IN ["user", "ua", "pc"])
+      OR ($event = "UPDATE" AND $before.kind != $after.kind
+        AND ($before.kind IN ["user", "ua", "pc"] OR $after.kind IN ["user", "ua", "pc"])) {
+      fn::authz_cache::bump();
+    };
   };
 
 DEFINE EVENT OVERWRITE assign_change_event ON assign
   WHEN $event = "CREATE" OR $event = "UPDATE" OR $event = "DELETE"
   THEN {
     fn::history::capture($value, $event, "assign");
+    fn::authz_cache::bump();
   };
 
 DEFINE EVENT OVERWRITE assoc_change_event ON assoc

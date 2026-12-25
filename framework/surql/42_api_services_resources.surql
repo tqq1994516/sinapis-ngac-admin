@@ -25,40 +25,52 @@ DEFINE FUNCTION OVERWRITE fn::resource::resolve($value: any) -> option<record> {
   RETURN $rec;
 };
 
-DEFINE FUNCTION OVERWRITE fn::resource::can_read($user_node: record, $obj_node: record) -> bool {
-  LET $d = fn::ngac::check($user_node, $obj_node, "read");
+-- Context-aware helpers reuse the middleware/GraphQL principal's user closure.
+-- The standalone variants compute it once and share it between the operation and
+-- its manage fallback, rather than traversing the same user graph twice.
+DEFINE FUNCTION OVERWRITE fn::resource::can_read_ctx($ctx: object, $obj_node: record) -> bool {
+  LET $d = fn::ngac::check_with_context($ctx, $obj_node, "read");
   IF $d.allowed = true {
     RETURN true;
   };
-  LET $m = fn::ngac::check($user_node, $obj_node, "manage");
-  IF $m.allowed = true {
+  LET $m = fn::ngac::check_with_context($ctx, $obj_node, "manage");
+  RETURN $m.allowed = true;
+};
+
+DEFINE FUNCTION OVERWRITE fn::resource::can_write_ctx($ctx: object, $obj_node: record) -> bool {
+  LET $d = fn::ngac::check_with_context($ctx, $obj_node, "write");
+  IF $d.allowed = true {
     RETURN true;
   };
-  RETURN false;
+  LET $m = fn::ngac::check_with_context($ctx, $obj_node, "manage");
+  RETURN $m.allowed = true;
+};
+
+DEFINE FUNCTION OVERWRITE fn::resource::can_delete_ctx($ctx: object, $obj_node: record) -> bool {
+  LET $d = fn::ngac::check_with_context($ctx, $obj_node, "delete");
+  IF $d.allowed = true {
+    RETURN true;
+  };
+  LET $m = fn::ngac::check_with_context($ctx, $obj_node, "manage");
+  RETURN $m.allowed = true;
+};
+
+DEFINE FUNCTION OVERWRITE fn::resource::can_read($user_node: record, $obj_node: record) -> bool {
+  LET $now = time::now();
+  LET $ctx = { user_node: $user_node, user_closure: fn::ngac::up_user_at($user_node, 32, $now), authz_at: $now };
+  RETURN fn::resource::can_read_ctx($ctx, $obj_node);
 };
 
 DEFINE FUNCTION OVERWRITE fn::resource::can_write($user_node: record, $obj_node: record) -> bool {
-  LET $d = fn::ngac::check($user_node, $obj_node, "write");
-  IF $d.allowed = true {
-    RETURN true;
-  };
-  LET $m = fn::ngac::check($user_node, $obj_node, "manage");
-  IF $m.allowed = true {
-    RETURN true;
-  };
-  RETURN false;
+  LET $now = time::now();
+  LET $ctx = { user_node: $user_node, user_closure: fn::ngac::up_user_at($user_node, 32, $now), authz_at: $now };
+  RETURN fn::resource::can_write_ctx($ctx, $obj_node);
 };
 
 DEFINE FUNCTION OVERWRITE fn::resource::can_delete($user_node: record, $obj_node: record) -> bool {
-  LET $d = fn::ngac::check($user_node, $obj_node, "delete");
-  IF $d.allowed = true {
-    RETURN true;
-  };
-  LET $m = fn::ngac::check($user_node, $obj_node, "manage");
-  IF $m.allowed = true {
-    RETURN true;
-  };
-  RETURN false;
+  LET $now = time::now();
+  LET $ctx = { user_node: $user_node, user_closure: fn::ngac::up_user_at($user_node, 32, $now), authz_at: $now };
+  RETURN fn::resource::can_delete_ctx($ctx, $obj_node);
 };
 
 DEFINE FUNCTION OVERWRITE fn::api::resource_create($req: object) -> object {
@@ -138,7 +150,7 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_create($req: object) -> object {
   };
 
   LET $can_manage_oa = fn::authz::can_manage_node($ctx, $oa_rec);
-  LET $can_write = fn::resource::can_write($ctx.user_node, $oa_node);
+  LET $can_write = fn::resource::can_write_ctx($ctx,$oa_node);
   IF !$can_manage_oa AND !$can_write {
     RETURN fn::http::error(403, "forbidden", "You cannot create resources under this OA", { oa: $oa_node });
   };
@@ -308,7 +320,7 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_get($req: object) -> object {
   };
   LET $res = SELECT * FROM ONLY $res_id;
   IF !fn::row::visible($ctx, "resource", $res) {
-    LET $d = fn::ngac::check($ctx.user_node, $res.node, "read");
+    LET $d = fn::ngac::check_with_context($ctx, $res.node, "read");
     RETURN fn::http::error(403, "forbidden", "You do not have read access to this resource", {
       reason: $d.reason
     });
@@ -327,8 +339,8 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_update($req: object) -> object {
     RETURN fn::http::error(404, "resource_not_found", "Resource was not found", {});
   };
   LET $res = SELECT * FROM ONLY $res_id;
-  IF !fn::resource::can_write($ctx.user_node, $res.node) {
-    LET $d = fn::ngac::check($ctx.user_node, $res.node, "write");
+  IF !fn::resource::can_write_ctx($ctx,$res.node) {
+    LET $d = fn::ngac::check_with_context($ctx, $res.node, "write");
     RETURN fn::http::error(403, "forbidden", "You do not have write access to this resource", {
       reason: $d.reason
     });
@@ -367,8 +379,8 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_delete($req: object) -> object {
     RETURN fn::http::error(404, "resource_not_found", "Resource was not found", {});
   };
   LET $res = SELECT * FROM ONLY $res_id;
-  IF !fn::resource::can_delete($ctx.user_node, $res.node) {
-    LET $d = fn::ngac::check($ctx.user_node, $res.node, "delete");
+  IF !fn::resource::can_delete_ctx($ctx, $res.node) {
+    LET $d = fn::ngac::check_with_context($ctx, $res.node, "delete");
     RETURN fn::http::error(403, "forbidden", "You do not have delete access to this resource", {
       reason: $d.reason
     });
