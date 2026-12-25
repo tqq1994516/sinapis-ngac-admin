@@ -7,7 +7,7 @@
 - 所有业务接口都通过 `DEFINE API` 暴露，配合自定义 middleware（`fn::mw::auth`）和 service function（`fn::api::*`）实现。
 - 认证只使用原生 **RECORD access + WITH REFRESH**（JS SDK 前端）。Custom API 接受原生 Bearer JWT，并通过 `$auth` 建立 NGAC 上下文，不提供自定义登录、刷新或登出业务接口。
 - 授权使用 **NGAC（Next Generation Access Control）** 图模型：`node` + `assign` / `assoc` / `prohibit` 三类带属性策略边，另以无属性轻量 `govern` 表达资源 object 到 OA 的固定治理关系。
-- 提供数据驱动的类型化标签：不可变命名类型、全局标签定义、接口默认值、递归运行时校验和权限过滤 selector；不支持 `result`，基础标量是 `str / float / bool / datetime / record`。
+- 提供数据驱动的类型化标签：不可变命名类型、全局标签定义、接口默认值、递归运行时校验和权限过滤 selector；不支持 `result`，基础标量是 `str / float / bool / datetime / record / range<min,max>`。
 - 支持永久（`until = NONE`）与有限期（`until = 未来时间`）的授权和禁止。
 - 提供决策解释（`/ngac/explain`）、完整 NGAC 图查询（`/ngac/graph`）和版本历史（`/history/:table/:id`）。
 - 使用同步 `EVENT` 自动完成资源与图模型联动，并将资源、节点和策略边变更写入 `change_event` 时间线索引。
@@ -182,12 +182,13 @@ DEFINE FIELD updated_at ON node TYPE option<datetime>;
 | `entity_tag` | 实体到 `tag_def` 的关系，保存校验后的值、查询投影和创建/修改人 |
 | `entity_interface` | 实体到接口的关系；分离接口不会删除已经写入的标签值 |
 
-**类型边界：**基础标量接受 `str / float / bool / datetime / record`，不支持 `result`，也不开放 `int / decimal / bytes` 等其他标量；`record<app_user>` 形式会额外校验引用表名，且只接受能被服务端解析成 record 的引用。复合类型支持 `record / variant / enum / flags / union / list / option / tuple / map / alias`。命名类型只能引用已经注册的类型，注册 API 不提供类型更新，因此没有前向引用和递归类型；运行时校验深度上限为 16。
+**类型边界：**基础标量接受 `str / float / bool / datetime / record / range<min,max>`，不支持 `result`，也不开放 `int / decimal / bytes` 等其他标量；`record<app_user>` 形式会额外校验引用表名，且只接受能被服务端解析成 record 的引用。复合类型支持 `record / variant / enum / flags / union / list / option / tuple / map / alias`。命名类型只能引用已经注册的类型，注册 API 不提供类型更新，因此没有前向引用和递归类型；运行时校验深度上限为 16。
 
 - `record` 校验必填、可选和未知字段；`variant` 使用 `{case, value?}`；`union` 必须恰好匹配一个分支。
 - `option` 通过请求是否包含 `value` 区分显式 `null/NONE` 与未传值；`map` 使用字符串键。
 - `float` 接受 JSON 数字（包括整数形式），根级浮点投影保存为 `value_float`。
 - `datetime` 只接受 RFC 3339 时间，投影保存为 `value_time`（可建索引、可做范围 selector）；`record` / `record<table>` 保存引用本身，投影保存为 `value_ref`，不会解引用目标行。
+- `range<min,max>` 是带闭区间的数值标量：两个边界都是 JSON 数字（整数或小数），写成不带空格的一个 token。取值必须是数字且落在 `[min, max]` 内，`value_kind` 记为 `range`，但值仍投影到 `value_float`，所以 `(key, value_float)` 索引和 `gt/gte/lt/lte` selector 不需要第二套实现。错误码：`expected_range`（不是数字）、`range_below_minimum`、`range_above_maximum`、`invalid_range_bounds`（min > max，在写值时才暴露）。
 - 值列使用命名类型约束：`DEFINE TYPE tag_value AS string | float | bool | datetime | record | array<...> | object`，字段声明为 `TYPE option<tag_value> | null`；`value_kind` 使用枚举类型 `tag_kind`（`str / float / bool / datetime / ref / array / object / variant / none`）。这样非标签标量（`bytes`、`uuid`、`geometry` 等）在进入校验器之前就被引擎挡住，同时保留显式 `null` 与未传值的区别。
 - 投影列（`value_str / value_float / value_bool / value_time / value_ref`）仍然是手写赋值，因为 4.0 的 `COMPUTED` 字段不能建索引；`value` 是唯一事实来源，投影只是可索引的影子列。
 - `flags` 的 Schema 保留稳定名称和 bit 分配，值使用唯一稳定名称数组，不因此开放整数基础类型。
@@ -474,6 +475,14 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 `type_ddl_from_tag_type` 事件在注册 `kind = "enum"` 的命名类型时自动登记一条候选（body 为按声明顺序排列的字符串字面量联合），这是"trigger 委派"唯一能真正完成的部分：事件只能写数据，不能建类型。超管审批后由 applier 落库，随后该枚举类型可被 `enum::values('name')` 读出、也可作为字段类型获得声明顺序排序。
 
 授权仍走 NGAC：`fn::ddl::can_request` 复用 `fn::authz::is_tenant_admin` / `is_group_admin` 与 `ctx.platform_admin`；`fn::ddl::visible` 决定列表可见范围，审批权限不再引入第二套 RBAC 表。
+
+### 8.7 全局 API middleware 与库级常量
+
+`50_api_routes.surql` 顶部有一条 `DEFINE CONFIG OVERWRITE API`，给全部 30 条路由统一挂了 `api::timeout(15s)` 和 CORS 响应头（`Access-Control-Allow-Origin / -Headers / -Methods`）。端点自己的 `MIDDLEWARE` 会在这条全局配置之上叠加，因此 `fn::mw::auth()` 仍然逐路由执行；`/health` 与浏览器预检（`OPTIONS`）落在各路由的 `FOR any PERMISSIONS FULL` 上，不受登录门槛影响。
+
+`20_ngac_core.surql` 顶部用 `DEFINE PARAM` 定义了库级常量：`$ngac_ops`（`read/write/delete/manage`）和 `$max_nesting_depth`（16）。op 词表此前在 `30`、`41`、`43` 各写一遍，嵌套深度在 `25` 写了三遍，现在只有一处定义；改词表或改深度上限不必再翻文件。
+
+`scripts/validate_data.py` 除了原有的一致性断言，还对 6 条热点查询跑 `EXPLAIN` 并要求命中声明索引（`assign_out`、`assoc_in`、`prohibit_out`、`resource_tenant`、`node_kind`、`entity_tag_key`），且计划中不得出现 `TableScan`。这是权限系统里最容易悄悄退化的部分：少一个索引，CI 立刻红。
 
 ## 9. SurrealDB 4.0.0 实现注意事项（已落到代码）
 

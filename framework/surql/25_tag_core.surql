@@ -60,7 +60,7 @@ DEFINE FUNCTION OVERWRITE fn::tag::flag_schema_valid($flag: any) -> bool {
 };
 
 DEFINE FUNCTION OVERWRITE fn::tag::expr_valid($expr: any, $depth: int) -> bool {
-  IF $depth > 16 {
+  IF $depth > $max_nesting_depth {
     RETURN false;
   };
   IF type::is_string($expr) {
@@ -68,7 +68,10 @@ DEFINE FUNCTION OVERWRITE fn::tag::expr_valid($expr: any, $depth: int) -> bool {
     -- other primitive are outside this tag system. datetime and record
     -- references are supported because they are tagged scalars, not results.
     RETURN $expr IN ["str", "float", "bool", "datetime", "record"]
-      OR string::matches(<string>$expr, /^record<[a-z_][a-z0-9_]{0,63}>$/);
+      OR string::matches(<string>$expr, /^record<[a-z_][a-z0-9_]{0,63}>$/)
+      -- range<min,max> is a bounded number: both bounds are JSON numbers,
+      -- written without spaces so the expression stays a single token.
+      OR string::matches(<string>$expr, /^range<-?[0-9]+(\.[0-9]+)?,-?[0-9]+(\.[0-9]+)?>$/);
   };
   LET $type = fn::tag::type_record($expr);
   IF $type = NONE {
@@ -78,7 +81,7 @@ DEFINE FUNCTION OVERWRITE fn::tag::expr_valid($expr: any, $depth: int) -> bool {
 };
 
 DEFINE FUNCTION OVERWRITE fn::tag::definition_valid($kind: string, $definition: any, $depth: int) -> bool {
-  IF $depth > 16 OR !type::is_object($definition) {
+  IF $depth > $max_nesting_depth OR !type::is_object($definition) {
     RETURN false;
   };
   IF $kind = "record" {
@@ -176,7 +179,7 @@ DEFINE FUNCTION OVERWRITE fn::tag::validate_tuple_items($types: array, $values: 
 };
 
 DEFINE FUNCTION OVERWRITE fn::tag::validate($expr: any, $value: any, $depth: int) -> object {
-  IF $depth > 16 {
+  IF $depth > $max_nesting_depth {
     RETURN fn::tag::invalid("type_depth_exceeded", "Type nesting exceeds 16 levels", "");
   };
   IF type::is_string($expr) {
@@ -197,6 +200,28 @@ DEFINE FUNCTION OVERWRITE fn::tag::validate($expr: any, $value: any, $depth: int
     IF $expr = "record" {
       RETURN IF type::is_record($value) THEN fn::tag::ok() ELSE fn::tag::invalid("expected_record_ref", "Expected a record reference", "") END;
     };
+    IF string::matches(<string>$expr, /^range<-?[0-9]+(\.[0-9]+)?,-?[0-9]+(\.[0-9]+)?>$/) {
+      -- range<min,max> stores a plain number that must sit inside the closed
+      -- interval. The value column is value_float, so range queries and the
+      -- (key, value_float) index keep working without a second projection.
+      LET $parts = string::split(string::replace(string::replace(<string>$expr, "range<", ""), ">", ""), ",");
+      LET $min = <float>$parts[0];
+      LET $max = <float>$parts[1];
+      IF $min > $max {
+        RETURN fn::tag::invalid("invalid_range_bounds", "Range minimum is greater than its maximum", "");
+      };
+      IF !(type::is_int($value) OR type::is_float($value)) {
+        RETURN fn::tag::invalid("expected_range", "Expected a number inside the declared range", "");
+      };
+      LET $number = <float>$value;
+      IF $number < $min {
+        RETURN fn::tag::invalid("range_below_minimum", "Value is below the range minimum", "");
+      };
+      IF $number > $max {
+        RETURN fn::tag::invalid("range_above_maximum", "Value is above the range maximum", "");
+      };
+      RETURN fn::tag::ok();
+    };
     IF string::matches(<string>$expr, /^record<[a-z_][a-z0-9_]{0,63}>$/) {
       -- record<table> pins the referenced table; the tag stores the reference,
       -- never the referenced record itself.
@@ -209,7 +234,7 @@ DEFINE FUNCTION OVERWRITE fn::tag::validate($expr: any, $value: any, $depth: int
       };
       RETURN fn::tag::ok();
     };
-    RETURN fn::tag::invalid("unsupported_tag_primitive", "Only str, float, bool, datetime and record primitives are supported; result is not supported", "");
+    RETURN fn::tag::invalid("unsupported_tag_primitive", "Only str, float, bool, datetime, record and range<min,max> primitives are supported; result is not supported", "");
   };
 
   LET $type = fn::tag::type_record($expr);
@@ -452,6 +477,7 @@ DEFINE FUNCTION OVERWRITE fn::tag::write($ctx: object, $entity: record, $key: st
     ELSE IF $def.type_ref = "bool" { "bool" }
     ELSE IF $def.type_ref = "datetime" { "datetime" }
     ELSE IF $def.type_ref = "record" OR string::matches(<string>$def.type_ref, /^record<[a-z_][a-z0-9_]{0,63}>$/) { "ref" }
+    ELSE IF string::matches(<string>$def.type_ref, /^range<-?[0-9]+(\.[0-9]+)?,-?[0-9]+(\.[0-9]+)?>$/) { "range" }
     ELSE IF $type != NONE AND $type.kind = "variant" { "variant" }
     ELSE IF $candidate = NONE OR $candidate = NULL { "none" }
     ELSE IF type::is_array($candidate) { "array" }
@@ -462,7 +488,9 @@ DEFINE FUNCTION OVERWRITE fn::tag::write($ctx: object, $entity: record, $key: st
     ELSE IF type::is_int($candidate) OR type::is_float($candidate) { "float" }
     ELSE { "str" };
   LET $value_str = IF $kind = "str" { $candidate } ELSE { NONE };
-  LET $value_float = IF $def.type_ref = "float" { <float>$candidate } ELSE { NONE };
+  LET $value_float = IF $def.type_ref = "float"
+      OR string::matches(<string>$def.type_ref, /^range<-?[0-9]+(\.[0-9]+)?,-?[0-9]+(\.[0-9]+)?>$/)
+    { <float>$candidate } ELSE { NONE };
   LET $value_bool = IF $kind = "bool" AND type::is_bool($candidate) { $candidate } ELSE { NONE };
   LET $value_time = IF type::is_datetime($candidate) { $candidate } ELSE { NONE };
   LET $value_ref = IF type::is_record($candidate) { <record>$candidate } ELSE { NONE };

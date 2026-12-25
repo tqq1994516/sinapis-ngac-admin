@@ -11,7 +11,7 @@ DEFINE FUNCTION OVERWRITE fn::api::ngac_check($req: object) -> object {
     RETURN fn::http::error(400, "invalid_body", "JSON object body is required", {});
   };
   LET $op = $body.op;
-  IF !type::is_string($op) OR !($op IN ["read", "write", "delete", "manage"]) {
+  IF !type::is_string($op) OR !($op IN $ngac_ops) {
     RETURN fn::http::error(400, "invalid_op", "op must be one of read, write, delete, manage", {});
   };
 
@@ -46,7 +46,7 @@ DEFINE FUNCTION OVERWRITE fn::api::ngac_explain($req: object) -> object {
     RETURN fn::http::error(400, "invalid_body", "JSON object body is required", {});
   };
   LET $op = $body.op;
-  IF !type::is_string($op) OR !($op IN ["read", "write", "delete", "manage"]) {
+  IF !type::is_string($op) OR !($op IN $ngac_ops) {
     RETURN fn::http::error(400, "invalid_op", "op must be one of read, write, delete, manage", {});
   };
 

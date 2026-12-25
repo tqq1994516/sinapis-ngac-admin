@@ -50,7 +50,7 @@
 - **Custom API 只处理业务**：所有受保护请求使用 `Authorization: Bearer <原生JWT>`，middleware 只信任 `$auth`。
 - **无自定义认证接口**：不存在 `/auth/login`、`/auth/refresh`、`/auth/logout`；`X-Access-Token` 与 `Authorization: Token` 不是回退路径。
 - **NGAC 鉴权**：PC / UA / OA / object 节点与 ASSIGN / ASSOC / PROHIBIT 三类边；支持永久和有限期授权/禁止。
-- **类型化标签**：支持 record、variant、enum、flags、union、list、option、tuple、map、alias；基础标量是 `str / float / bool / datetime / record`，明确不支持 `result`；标签值固定命名类型版本，接口可填默认值，selector 逐条执行实体读权限过滤。
+- **类型化标签**：支持 record、variant、enum、flags、union、list、option、tuple、map、alias；基础标量是 `str / float / bool / datetime / record / range<min,max>`（range 是带上下界的数值），明确不支持 `result`；标签值固定命名类型版本，接口可填默认值，selector 逐条执行实体读权限过滤。
 - **图执行优化**：资源治理使用无属性 `LIGHTWEIGHT govern`；`node` 配置 `INLINE EDGES 128 INLINE REFERENCES 64`，图遍历与 `<~` 反查可命中内联缓存，超容量自动回退索引。
 - **同步事件**：资源创建、标题同步、删除清理由事务内 EVENT 自动完成；策略和资源变更自动写入 `change_event`，不使用非确定性的异步鉴权副作用。
 - **版本历史**：`GET /history/:table/:id` 返回时间线和快照；`?at=` 通过 `SELECT ... VERSION` 读取任意时间点，包括删除前状态；SurrealKV 配置 `retention=90d`，由 compaction 回收过期历史版本。
@@ -242,7 +242,7 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 ## 测试与 CI
 
 - `python scripts/import_surql.py [--reset]`：按 schema → tag schema/events → NGAC/tag core → auth → services → routes → seed 顺序导入，每条都是可重复执行的当前状态。
-- `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生认证边界和标签类型/值。
+- `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生认证边界和标签类型/值，并对 6 条热点权限查询断言命中声明索引（不得退化为 `TableScan`）。
 - `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照，以及标签递归校验、日期/引用标量、默认值、接口、selector、原生类型请求队列和权限隔离。
 - `python scripts/apply_types.py [--dry-run]`：用 **root 会话**把已批准的 `DEFINE TYPE` 请求落库；record 用户无法执行 DDL，这是唯一入口。
 - `python scripts/validate_types.py`：校验队列与类型注册表一致（无滞留 approved、applied 都有对应类型、`tag_value`/`tag_kind` 覆盖新标量）。

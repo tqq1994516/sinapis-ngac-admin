@@ -319,7 +319,7 @@ curl -sS "$BASE/history/assign/<assign_id>" -H "Authorization: Bearer $CAROL"
 
 ### 5.8 类型化标签：写入、接口与 selector
 
-样例 `40_typed_tags.surql` 注册了 10 个不可变命名类型、13 个标签定义、1 个接口和 17 条标签值。所有值都通过正式 `fn::tag::write` 写入，覆盖 record、variant、enum、flags、union、list、option、tuple、map、alias，以及 `str / float / bool / datetime / record` 五种基础标量；不支持 `result` 或 `int` 基础类型。
+样例 `40_typed_tags.surql` 注册了 10 个不可变命名类型、13 个标签定义、1 个接口和 17 条标签值。所有值都通过正式 `fn::tag::write` 写入，覆盖 record、variant、enum、flags、union、list、option、tuple、map、alias，以及 `str / float / bool / datetime / record / range<min,max>` 六种基础标量；不支持 `result` 或 `int` 基础类型。
 
 ```bash
 # 已认证用户读取类型和标签定义；注册写操作仅平台超管可用
@@ -480,8 +480,28 @@ curl -sS -X POST "$BASE/tags/query" \
 | `"resource:res_acme_salary"`（`record<app_user>` 下） | `record_table_mismatch` |
 | `"app_user:not-there"`（无法解析成 record） | `expected_record_ref` |
 | `"record<NotAtable>"` 注册 | `unsupported_tag_primitive` |
+| `1.2`（`range<0,1>` 下） | `range_above_maximum` |
+| `-0.1`（`range<0,1>` 下） | `range_below_minimum` |
+| `"0.5"` 字符串（`range<0,1>` 下） | `expected_range` |
+| `range<0,1,2>` 注册 | `unsupported_tag_primitive` |
 
 标签本身只存引用，不解引用目标行；引用目标是否可读仍由 NGAC 决定，不会因为写了标签而获得额外权限。
+
+```bash
+# 有界数值：range<min,max>，两个边界必填、闭区间、投影到 value_float
+curl -sS -X POST "$BASE/tags/definitions" \
+  -H "Authorization: Bearer $SUPER" -H 'Content-Type: application/json' \
+  -d '{"key":"confidence","type":"range<0,1>","applies_to":["resource"]}'
+
+curl -sS -X PUT "$BASE/tags/entity/resource/res_acme_handbook/confidence" \
+  -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
+  -d '{"value":0.42}'
+
+# 越界与类型错误都是 400 tag_type_mismatch，details.code 区分原因
+curl -sS -X PUT "$BASE/tags/entity/resource/res_acme_handbook/confidence" \
+  -H "Authorization: Bearer $CAROL" -H 'Content-Type: application/json' \
+  -d '{"value":1.2}'          # -> range_above_maximum
+```
 
 ```bash
 # 租户管理员提交一个原生类型请求（数据写入，不需要 DDL 权限）
@@ -534,7 +554,7 @@ python scripts/e2e_test.py
 
 > 必须启用 versioned SurrealKV 才能运行历史校验。启动 URI 的 `retention=90d` 默认保留 90 天历史版本，由 compaction 回收过期快照，不是精确到秒的表 TTL，也不会删除普通 `change_event` 行。内存引擎可运行普通鉴权、标签和 CRUD，但无法提供本项目使用的 `SELECT ... VERSION` 能力。
 
-数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、30 条 API，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record` 标量边界和原生类型请求队列一致性。
+数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、30 条 API，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record / range<min,max>` 标量边界和原生类型请求队列一致性。
 
 ### 6.2 端到端测试覆盖（`scripts/e2e_test.py`）
 

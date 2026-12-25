@@ -9,7 +9,7 @@
 -- kind vocabulary engine-level validation, so junk that is not a tag scalar can
 -- never reach the registry validator.
 DEFINE TYPE IF NOT EXISTS tag_kind AS
-  "str" | "float" | "bool" | "datetime" | "ref"
+  "str" | "float" | "bool" | "datetime" | "ref" | "range"
   | "array" | "object" | "variant" | "list" | "map" | "none";
 
 DEFINE TYPE IF NOT EXISTS tag_value AS

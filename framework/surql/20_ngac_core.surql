@@ -14,6 +14,11 @@
 -- All closures are breadth-first with a visited set and a hard depth bound. They do NOT
 -- enumerate paths (no `.{..}`), so DAG fan-out cannot cause exponential path explosion.
 
+-- Database-wide constants. One definition, read by functions and by validation code,
+-- so the op vocabulary and the nesting bound cannot drift between files.
+DEFINE PARAM OVERWRITE $ngac_ops VALUE ["read", "write", "delete", "manage"];
+DEFINE PARAM OVERWRITE $max_nesting_depth VALUE 16;
+
 DEFINE FUNCTION OVERWRITE fn::ngac::up_rec($frontier: array, $visited: array, $depth: int, $max_depth: int) -> array {
   IF $depth >= $max_depth OR array::len($frontier) = 0 {
     RETURN $visited;

@@ -42,7 +42,7 @@ DEFINE FUNCTION OVERWRITE fn::api::group_create($req: object) -> object {
   RELATE $ua_admin->assign->$ua_all SET reason = "group bootstrap", created_by = $ctx.user_id;
   RELATE $oa_shared->assign->$pc SET reason = "group bootstrap", created_by = $ctx.user_id;
   RELATE $ua_admin->assoc->$oa_shared SET
-    ops = ["read", "write", "delete", "manage"],
+    ops = $ngac_ops,
     reason = "group bootstrap",
     group = $grp_id,
     created_by = $ctx.user_id;
@@ -104,7 +104,7 @@ DEFINE FUNCTION OVERWRITE fn::api::tenant_create($req: object) -> object {
   RELATE $ua_member->assign->$ua_all SET reason = "tenant bootstrap", created_by = $ctx.user_id;
   RELATE $oa_root->assign->$pc SET reason = "tenant bootstrap", created_by = $ctx.user_id;
   RELATE $ua_admin->assoc->$oa_root SET
-    ops = ["read", "write", "delete", "manage"],
+    ops = $ngac_ops,
     reason = "tenant bootstrap",
     group = $group_id,
     created_by = $ctx.user_id;
@@ -114,7 +114,7 @@ DEFINE FUNCTION OVERWRITE fn::api::tenant_create($req: object) -> object {
   LET $super = type::record("node", "ua_platform_superadmin");
   IF record::exists($super) {
     RELATE $super->assoc->$oa_root SET
-      ops = ["read", "write", "delete", "manage"],
+      ops = $ngac_ops,
       reason = "platform superadmin tenant bootstrap",
       group = $group_id,
       created_by = $ctx.user_id;

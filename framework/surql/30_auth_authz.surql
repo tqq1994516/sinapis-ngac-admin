@@ -350,7 +350,7 @@ DEFINE FUNCTION OVERWRITE fn::ops::valid($ops: any) -> bool {
   IF !type::is_array($ops) OR array::len($ops) = 0 {
     RETURN false;
   };
-  RETURN array::all($ops, |$op| type::is_string($op) AND $op IN ["read", "write", "delete", "manage"]);
+  RETURN array::all($ops, |$op| type::is_string($op) AND $op IN $ngac_ops);
 };
 
 -- Returns { ok, value: option<datetime>, message }. `NONE`/null = indefinite (permanent).

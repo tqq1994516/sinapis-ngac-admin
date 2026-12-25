@@ -5,6 +5,21 @@
 -- RECORD access identity in $auth and injects $request.context.ctx.
 
 -- ---------------------------------------------------------------------------
+-- Database-wide API middleware
+--   Timeout applies to every endpoint that does not override it; the CORS
+--   headers make the static frontend able to call the instance directly.
+--   Endpoint-level MIDDLEWARE (see each DEFINE API) runs on top of this.
+-- ---------------------------------------------------------------------------
+DEFINE CONFIG OVERWRITE API
+  MIDDLEWARE
+    api::timeout(15s),
+    api::res::headers({
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'authorization, content-type, surreal-ns, surreal-db',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS'
+    });
+
+-- ---------------------------------------------------------------------------
 -- Public endpoints
 -- ---------------------------------------------------------------------------
 DEFINE API OVERWRITE '/health'

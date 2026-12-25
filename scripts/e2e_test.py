@@ -998,6 +998,51 @@ def main() -> int:
     check(status == 400 and error_code(payload) == "unsupported_tag_primitive",
           "record<...> requires a lowercase table name", payload)
 
+    # ------------------------------------------------------------ bounded range
+    section("Tag scalars: bounded range<min,max>")
+
+    range_key = f"e2e_range_{run}"
+    status, payload = api("POST", "/tags/definitions", {
+        "key": range_key, "type": "range<0,1>", "applies_to": ["resource"],
+    }, superadmin)
+    check(status == 201, "platform admin can register a bounded range tag definition", payload)
+
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", range_key, 0.42)
+    range_tag = written_tag(payload)
+    check(status in (200, 201) and range_tag.get("value_kind") == "range"
+          and abs(float(range_tag.get("value_float", -1)) - 0.42) < 1e-9,
+          "range tag stores a bounded number, kind range, and projects value_float", payload)
+
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", range_key, 1)
+    check(status in (200, 201) and float(written_tag(payload).get("value_float", -1)) == 1.0,
+          "range bounds are inclusive at the maximum", payload)
+
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", range_key, 1.2)
+    check(status == 400 and failure_detail(payload).get("code") == "range_above_maximum",
+          "range tag rejects a number above the maximum", payload)
+
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", range_key, -0.1)
+    check(status == 400 and failure_detail(payload).get("code") == "range_below_minimum",
+          "range tag rejects a number below the minimum", payload)
+
+    status, payload = put_tag(carol, "resource", "res_acme_handbook", range_key, "0.5")
+    check(status == 400 and failure_detail(payload).get("code") == "expected_range",
+          "range tag rejects a non-numeric value", payload)
+
+    # Restore the in-bounds value; the rejected writes above left the last good one.
+    put_tag(carol, "resource", "res_acme_handbook", range_key, 0.42)
+    status, payload = api("POST", "/tags/query", {
+        "key": range_key, "op": "lte", "value": 0.5,
+    }, carol)
+    check(status == 200 and data_of(payload).get("count") == 1,
+          "range tags take part in value_float selectors", payload)
+
+    status, payload = api("POST", "/tags/definitions", {
+        "key": f"e2e_badrange_{run}", "type": "range<0,1,2>", "applies_to": ["resource"],
+    }, superadmin)
+    check(status == 400 and error_code(payload) == "unsupported_tag_primitive",
+          "range<...> accepts exactly two numeric bounds", payload)
+
     # ------------------------------------------------- DEFINE TYPE request queue
     section("Native type (DEFINE TYPE) request queue")
 

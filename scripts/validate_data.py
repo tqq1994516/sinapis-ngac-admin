@@ -27,7 +27,7 @@ PASSWORD = os.environ.get("SURREAL_PASS", "root")
 NS = os.environ.get("SURREAL_NS", "ngac")
 DB = os.environ.get("SURREAL_DB", "main")
 
-SUPPORTED_TAG_PRIMITIVES = {"str", "float", "bool", "datetime", "record"}
+SUPPORTED_TAG_PRIMITIVES = {"str", "float", "bool", "datetime", "record", "range"}
 
 PASSED = 0
 FAILED = 0
@@ -69,6 +69,22 @@ def sql(query: str) -> list[object]:
     if errors:
         raise RuntimeError(f"SQL returned errors: {errors[:3]}")
     return [r.get("result") for r in rows]
+
+
+def plan_operators(value: object, out: list[str] | None = None) -> list[str]:
+    """Flatten an EXPLAIN plan into `Operator:index` strings."""
+    found: list[str] = [] if out is None else out
+    if isinstance(value, dict):
+        if "operator" in value:
+            index = value.get("attributes", {}).get("index", "")
+            found.append(f"{value['operator']}:{index}")
+        for key, item in value.items():
+            if key != "operator":
+                plan_operators(item, found)
+    elif isinstance(value, list):
+        for item in value:
+            plan_operators(item, found)
+    return found
 
 
 def cache_hits(value: object) -> int:
@@ -144,6 +160,19 @@ def main() -> int:
           "resource governance uses a LIGHTWEIGHT relation", table_definitions.get("govern"))
     check(cache_hits(govern_plan) >= 1, "govern graph traversal hits INLINE EDGES cache", govern_plan)
     check(cache_hits(reference_plan) >= 1, "<~ resource lookup hits INLINE REFERENCES cache", reference_plan)
+
+    # --- planner uses the declared indexes on the hot permission queries -------
+    for label, query, index in (
+        ("assign by out node", "SELECT * FROM assign WHERE out = node:ua_acme_all", "assign_out"),
+        ("assoc by in node", "SELECT * FROM assoc WHERE in = node:ua_acme_all", "assoc_in"),
+        ("prohibit by out node", "SELECT * FROM prohibit WHERE out = node:oa_acme_root", "prohibit_out"),
+        ("resource by tenant", "SELECT * FROM resource WHERE tenant = tenant:acme", "resource_tenant"),
+        ("node by kind", 'SELECT * FROM node WHERE kind = "ua"', "node_kind"),
+        ("entity_tag by key", 'SELECT * FROM entity_tag WHERE key = "department"', "entity_tag_key"),
+    ):
+        operators = plan_operators(sql(query + " EXPLAIN;")[0])
+        check(f"IndexScan:{index}" in operators and not any(o.startswith("TableScan") for o in operators),
+              f"{label} uses the {index} index instead of a table scan", operators)
     check(precreate_snapshot == [], "VERSION before resource creation returns no record", precreate_snapshot)
     check(len(current_snapshot) == 1 and current_snapshot[0].get("id") == "resource:res_acme_handbook",
           "VERSION at now reads the current resource on versioned SurrealKV", current_snapshot)
@@ -172,6 +201,10 @@ def main() -> int:
     check("DEFINE TYPE tag_kind AS" in type_definitions.get("tag_kind", ""),
           "tag_kind is a named enum used by entity_tag.value_kind",
           type_definitions.get("tag_kind"))
+    check("range" in type_definitions.get("tag_kind", "")
+          and "range" in SUPPORTED_TAG_PRIMITIVES,
+          "tag_kind and the service whitelist both know the bounded range scalar",
+          {"tag_kind": type_definitions.get("tag_kind"), "primitives": sorted(SUPPORTED_TAG_PRIMITIVES)})
     entity_tag_def = table_definitions.get("entity_tag", "")
     entity_tag_fields = sql("(INFO FOR TABLE entity_tag).fields;")[0] or {}
     check("SCHEMAFULL" in entity_tag_def

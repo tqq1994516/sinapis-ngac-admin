@@ -92,8 +92,9 @@ def main() -> int:
     check(tag_value.startswith("DEFINE TYPE tag_value AS")
           and "datetime" in tag_value and "record" in tag_value,
           "tag_value accepts datetime and record scalars", tag_value)
-    check(tag_kind.startswith("DEFINE TYPE tag_kind AS") and "datetime" in tag_kind and "ref" in tag_kind,
-          "tag_kind covers datetime and ref kinds", tag_kind)
+    check(tag_kind.startswith("DEFINE TYPE tag_kind AS")
+          and "datetime" in tag_kind and "ref" in tag_kind and "range" in tag_kind,
+          "tag_kind covers datetime, ref and range kinds", tag_kind)
 
     print(f"\n==== TYPES: {PASSED} passed, {FAILED} failed ====")
     return 0 if FAILED == 0 else 1
