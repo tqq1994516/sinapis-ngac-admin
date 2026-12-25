@@ -26,7 +26,10 @@ DEFINE INDEX IF NOT EXISTS tenant_group ON tenant FIELDS group;
 -- ---------------------------------------------------------------------------
 -- Inline adjacency and incoming record-reference caches. High-degree nodes
 -- automatically fall back to indexed adjacency keys when a bucket fills.
-DEFINE TABLE OVERWRITE node SCHEMAFULL INLINE EDGES 128 INLINE REFERENCES 64;
+-- CHANGEFEED keeps a durable row-level log (with before-images) for forensics;
+-- it is readable only by root/owner over /sql, never from a Custom API.
+DEFINE TABLE OVERWRITE node SCHEMAFULL CHANGEFEED 90d INCLUDE ORIGINAL
+  INLINE EDGES 128 INLINE REFERENCES 64;
 DEFINE FIELD IF NOT EXISTS kind ON node TYPE string
   ASSERT $value IN ["user", "ua", "oa", "object", "pc"];
 DEFINE FIELD IF NOT EXISTS name ON node TYPE string;
@@ -45,7 +48,7 @@ DEFINE INDEX IF NOT EXISTS node_resource ON node FIELDS resource;
 -- ---------------------------------------------------------------------------
 -- Business resource protected by an NGAC object node
 -- ---------------------------------------------------------------------------
-DEFINE TABLE OVERWRITE resource SCHEMAFULL INLINE REFERENCES 8;
+DEFINE TABLE OVERWRITE resource SCHEMAFULL CHANGEFEED 90d INCLUDE ORIGINAL INLINE REFERENCES 8;
 DEFINE FIELD IF NOT EXISTS title ON resource TYPE string;
 DEFINE FIELD IF NOT EXISTS content ON resource TYPE string DEFAULT "";
 DEFINE FIELD IF NOT EXISTS kind ON resource TYPE string DEFAULT "document";
@@ -62,9 +65,28 @@ DEFINE INDEX IF NOT EXISTS resource_node ON resource FIELDS node UNIQUE;
 DEFINE INDEX IF NOT EXISTS resource_oa ON resource FIELDS oa;
 
 -- ---------------------------------------------------------------------------
+-- Full-text search over business content (BM25).
+--   4.0.0 accepts only single-column FULLTEXT indexes ("Expected one column,
+--   found 2"), so title and content are projected into one derived column and
+--   indexed once. search_text is written by the resource service functions and
+--   asserted by scripts/validate_data.py, which keeps the index drift-free
+--   without an extra event (an event UPDATE would add a second timeline row per
+--   edit, because resource_change_event fires on every UPDATE).
+--   The `class` tokenizer keeps a CJK run as one token, so CJK substrings only
+--   match through the bigram filter; ngram(2,2) is the cheapest setting that
+--   makes 财务 match 财务手册 while keeping latin recall.
+-- ---------------------------------------------------------------------------
+DEFINE FIELD IF NOT EXISTS search_text ON resource TYPE string DEFAULT "";
+DEFINE ANALYZER IF NOT EXISTS ngac_text
+  TOKENIZERS class, camel
+  FILTERS lowercase, ngram(2, 2);
+DEFINE INDEX IF NOT EXISTS resource_search_ft ON resource FIELDS search_text
+  FULLTEXT ANALYZER ngac_text BM25(1.2, 0.75);
+
+-- ---------------------------------------------------------------------------
 -- Application users authenticated exclusively by native RECORD access.
 -- ---------------------------------------------------------------------------
-DEFINE TABLE IF NOT EXISTS app_user SCHEMAFULL;
+DEFINE TABLE IF NOT EXISTS app_user SCHEMAFULL CHANGEFEED 90d INCLUDE ORIGINAL;
 DEFINE FIELD IF NOT EXISTS username ON app_user TYPE string
   ASSERT string::len($value) >= 3;
 DEFINE FIELD IF NOT EXISTS name ON app_user TYPE string DEFAULT "";
@@ -85,7 +107,7 @@ DEFINE INDEX IF NOT EXISTS app_user_node ON app_user FIELDS node;
 --   prohibit: in(user|ua)     -> out(oa|object), carries ops; deny overrides allow
 -- `until = NONE` means permanent; otherwise the edge is active only while until > now.
 -- ---------------------------------------------------------------------------
-DEFINE TABLE IF NOT EXISTS assign TYPE RELATION IN node OUT node ENFORCED SCHEMAFULL;
+DEFINE TABLE IF NOT EXISTS assign TYPE RELATION IN node OUT node ENFORCED SCHEMAFULL CHANGEFEED 90d INCLUDE ORIGINAL;
 DEFINE FIELD IF NOT EXISTS until ON assign TYPE option<datetime> DEFAULT NONE;
 DEFINE FIELD IF NOT EXISTS reason ON assign TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS created_at ON assign TYPE datetime DEFAULT time::now();
@@ -94,7 +116,7 @@ DEFINE INDEX IF NOT EXISTS assign_in ON assign FIELDS in;
 DEFINE INDEX IF NOT EXISTS assign_out ON assign FIELDS out;
 DEFINE INDEX IF NOT EXISTS assign_until ON assign FIELDS until;
 
-DEFINE TABLE IF NOT EXISTS assoc TYPE RELATION IN node OUT node ENFORCED SCHEMAFULL;
+DEFINE TABLE IF NOT EXISTS assoc TYPE RELATION IN node OUT node ENFORCED SCHEMAFULL CHANGEFEED 90d INCLUDE ORIGINAL;
 DEFINE FIELD IF NOT EXISTS ops ON assoc TYPE array<string>
   ASSERT array::len($value) > 0;
 DEFINE FIELD IF NOT EXISTS until ON assoc TYPE option<datetime> DEFAULT NONE;
@@ -106,7 +128,7 @@ DEFINE INDEX IF NOT EXISTS assoc_in ON assoc FIELDS in;
 DEFINE INDEX IF NOT EXISTS assoc_out ON assoc FIELDS out;
 DEFINE INDEX IF NOT EXISTS assoc_until ON assoc FIELDS until;
 
-DEFINE TABLE IF NOT EXISTS prohibit TYPE RELATION IN node OUT node ENFORCED SCHEMAFULL;
+DEFINE TABLE IF NOT EXISTS prohibit TYPE RELATION IN node OUT node ENFORCED SCHEMAFULL CHANGEFEED 90d INCLUDE ORIGINAL;
 DEFINE FIELD IF NOT EXISTS ops ON prohibit TYPE array<string>
   ASSERT array::len($value) > 0;
 DEFINE FIELD IF NOT EXISTS until ON prohibit TYPE option<datetime> DEFAULT NONE;

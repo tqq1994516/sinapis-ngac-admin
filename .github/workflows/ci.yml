@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   integration:
-    name: SurrealDB 4.0, SurQL, E2E, frontend and JS SDK
+    name: SurrealDB 4.0, SurQL, E2E, search, change feeds, frontend and JS SDK
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -87,6 +87,9 @@ jobs:
 
       - name: Run end-to-end custom API test suite
         run: python scripts/e2e_test.py
+
+      - name: Assert native change feeds capture before-images
+        run: python scripts/validate_changes.py
 
       - name: Apply approved native types as root
         run: |

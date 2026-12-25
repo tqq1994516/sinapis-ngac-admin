@@ -188,9 +188,22 @@ def main() -> int:
           and primitive_refs == {"str", "float", "bool"}
           and all(r in SUPPORTED_TAG_PRIMITIVES or r.startswith("record<") for r in primitive_refs),
           "tag definitions use named types or only supported tag primitives", primitive_refs)
-    check(len(db_info.get("apis", {})) == 30,
-          "all 30 Custom API routes including typed tags and native-type requests are registered",
+    check(len(db_info.get("apis", {})) == 31,
+          "all 31 Custom API routes including search, typed tags and native-type requests are registered",
           sorted(db_info.get("apis", {})))
+
+    # --- full-text search projection and change feed ---------------------------
+    resource_definition = str(db_info.get("tables", {}).get("resource", ""))
+    check("CHANGEFEED" in resource_definition and "INCLUDE ORIGINAL" in resource_definition,
+          "resource declares CHANGEFEED with before-images for ops forensics", resource_definition)
+    analyzers = db_info.get("analyzers", {})
+    indexes = sql("RETURN (INFO FOR TABLE resource).indexes;")[0] or {}
+    check("ngac_text" in analyzers and "resource_search_ft" in indexes,
+          "the BM25 analyzer and the search_text index are registered",
+          {"analyzers": sorted(analyzers), "indexes": sorted(indexes)})
+    drifted = [r.get("id") for r in resources
+               if r.get("search_text") != f"{r.get('title', '')} {r.get('content', '')}"]
+    check(not drifted, "every resource keeps search_text equal to title + content", drifted)
 
     # --- named types for tag values and the DEFINE TYPE request queue ----------
     type_definitions = db_info.get("types", {})

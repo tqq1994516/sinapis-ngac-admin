@@ -525,6 +525,44 @@ curl -sS -X POST "$ORIGIN/sql" -u root:root -H "Surreal-NS: ngac" -H "Surreal-DB
 
 `tag_type` 注册 `kind = "enum"` 时会由 `type_ddl_from_tag_type` 事件自动登记一条候选请求（例如 seed 的 `core:region@1` 会生成 `tag_core_region_v1 AS 'nanjing' | 'shanghai' | 'beijing'`），审批后同样由 applier 落库。
 
+### 5.12 全文检索与原生变更流
+
+检索走 `GET /search`，命中后再逐条过 NGAC 读权限，所以同一个 `q` 在不同账号下结果不同：
+
+```bash
+# alice（Acme 文档 OA 成员）能搜到 Acme 手册
+curl -sS "$BASE/search?q=handbook" -H "Authorization: Bearer $ALICE"
+
+# 中文两字即可命中：class 分词器把「财务手册」当一个 token，靠 ngram(2,2) 子串匹配
+curl -sS "$BASE/search?q=%E4%BA%A7%E5%93%81%E6%89%8B%E5%86%8C" -H "Authorization: Bearer $ALICE"
+
+# carol（Acme 租户管理员）搜到的只有本租户：Globex 的 runbook 不会出现
+curl -sS "$BASE/search?q=salary" -H "Authorization: Bearer $CAROL"
+
+# bob 对 Acme 文档有 PROHIBIT，即使 BM25 命中也会被滤掉（count = 0）
+curl -sS "$BASE/search?q=handbook" -H "Authorization: Bearer $BOB"
+
+# q 至少 2 字符、limit 1–50，越界返回 400
+curl -sS "$BASE/search?q=a" -H "Authorization: Bearer $ALICE"
+curl -sS "$BASE/search?q=handbook&limit=99" -H "Authorization: Bearer $ALICE"
+```
+
+变更流是运维侧的只读取证层，**不是**业务接口：`SHOW CHANGES` 在 `DEFINE FUNCTION` / `DEFINE API` 体内是语法错误，只能在 root 的 `/sql` 顶层执行。
+
+```bash
+# 看某个表的变更：versionstamp、动作、以及更新时被替换掉的旧值
+python scripts/show_changes.py --table resource --limit 5
+
+# 只看某条记录（脚本在客户端按 record id 过滤）
+python scripts/show_changes.py --table resource --record resource:res_acme_handbook
+
+# 从某个版本戳或某个时间点开始读，直接看底层返回
+curl -sS -X POST "$ORIGIN/sql" -u root:root -H "Surreal-NS: ngac" -H "Surreal-DB: main" \
+  -H 'Content-Type: text/plain' --data-binary "SHOW CHANGES FOR TABLE resource SINCE d'2026-01-01T00:00:00Z' LIMIT 5;"
+```
+
+`INCLUDE ORIGINAL` 才会保留旧值：更新记录形如 `{current: {...}, update: [{op: "replace", path: "/n", value: <旧值>}]}`，删除记录形如 `{delete: {id, original: {删前整行}}}`。业务侧时间线仍读 `GET /history/:table/:id`，因为只有 `change_event` 知道 actor / tenant / group。
+
 ## 6. 本地运行与验证
 
 ### 6.1 启动 SurrealDB 4.0.0
@@ -550,11 +588,12 @@ surreal start "surrealkv://ngac-data?versioned=true&retention=90d" --bind 127.0.
 python scripts/import_surql.py
 python scripts/validate_data.py
 python scripts/e2e_test.py
+python scripts/validate_changes.py
 ```
 
 > 必须启用 versioned SurrealKV 才能运行历史校验。启动 URI 的 `retention=90d` 默认保留 90 天历史版本，由 compaction 回收过期快照，不是精确到秒的表 TTL，也不会删除普通 `change_event` 行。内存引擎可运行普通鉴权、标签和 CRUD，但无法提供本项目使用的 `SELECT ... VERSION` 能力。
 
-数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、30 条 API，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record / range<min,max>` 标量边界和原生类型请求队列一致性。
+数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、31 条 API、`search_text` 投影与 BM25 索引，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record / range<min,max>` 标量边界和原生类型请求队列一致性。
 
 ### 6.2 端到端测试覆盖（`scripts/e2e_test.py`）
 
@@ -566,6 +605,7 @@ python scripts/e2e_test.py
 - 资源：创建生成无连字符 object id、同步事件更新节点、读/更新/删除、Alice 创建与删除边界、Bob prohibition 拒绝、列表 NGAC 过滤、Globex/Acme 隔离、集团共享资源。
 - 事件与历史：资源 v1/v2 快照、object 独立时间线、ASSIGN 创建/删除及删除前快照、资源删除后追溯、轻量边自动清理、普通用户与跨租户 403、非法表/时间参数 400。
 - 类型化标签：类型注册权限、禁止 `result/int`、record 可选/未知/必填字段、所有复合类型正反向值、显式 `null`、合并策略、接口预检/默认值/分离、selector 数值与 variant case 查询、跨租户和 NGAC 读权限过滤。
+- 检索：BM25 命中与分数、CJK 二字子串、租户作用域、跨租户与 PROHIBIT 过滤、短查询/越界 limit/未知租户 400·404、写后即时可搜、改正文后旧词消失新词命中、删除后掉出索引。
 - 管理：集团/租户/用户开通、重复冲突、角色列表作用域、新租户管理员原生登录并管理本租户、跨租户用户开通拒绝和超管跨租户节点。
 
 ## 7. 适配真实企业的建议

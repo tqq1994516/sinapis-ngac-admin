@@ -63,7 +63,7 @@ DEFINE INDEX IF NOT EXISTS tag_interface_version_unique ON tag_interface FIELDS 
 
 -- Generic entity -> tag definition edge. OUT is constrained to the registry;
 -- IN is resolved and authorized by fn::tag::entity / fn::tag::can_* helpers.
-DEFINE TABLE IF NOT EXISTS entity_tag TYPE RELATION OUT tag_def ENFORCED SCHEMAFULL;
+DEFINE TABLE IF NOT EXISTS entity_tag TYPE RELATION OUT tag_def ENFORCED SCHEMAFULL CHANGEFEED 90d INCLUDE ORIGINAL;
 DEFINE FIELD IF NOT EXISTS key ON entity_tag TYPE string;
 DEFINE FIELD IF NOT EXISTS type_ref ON entity_tag TYPE any;
 DEFINE FIELD IF NOT EXISTS type_version ON entity_tag TYPE option<int> DEFAULT NONE;

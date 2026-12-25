@@ -142,6 +142,7 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_create($req: object) -> object {
   LET $res = CREATE ONLY resource SET
     title = string::trim($title),
     content = $content,
+    search_text = string::trim($title) + ' ' + $content,
     kind = $rkind,
     tenant = $tenant_id,
     group = $group_id,
@@ -192,6 +193,103 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_list($req: object) -> object {
   RETURN fn::http::ok(200, { count: array::len($filtered), resources: $filtered });
 };
 
+-- Full-text search over resource title/content (BM25 through the ngac_text
+-- analyzer). Scope is resolved exactly like resource_list; the NGAC read check
+-- runs per hit so search never leaks a document the caller cannot open.
+--
+-- 4.0.0 quirk that shapes this split: the MATCHES operand must be the function
+-- parameter itself. `@@ $q` works, but aliasing it first (`LET $q2 = $q`) fails
+-- IR lowering with "stale IR id: ir_lower::expr: value", `@1@ <string>$q` drops
+-- the MATCHES clause entirely ("no MATCHES clause found"), and reaching into an
+-- object (`$req.query.q`) fails too. Hence one thin function that owns the
+-- predicate, and one service function that validates and formats.
+DEFINE FUNCTION OVERWRITE fn::search::hits(
+  $q: string, $tenant: any, $group: option<record>, $platform: bool, $limit: int
+) -> array {
+  LET $hits = IF $tenant != NONE {
+    SELECT id, title, content, kind, tenant, group, node, owner, updated_at,
+           search::score(1) AS score
+      FROM resource
+      WHERE search_text @@ $q
+        AND (tenant = $tenant.id OR ($tenant.group != NONE AND tenant = NONE AND group = $tenant.group))
+      ORDER BY score DESC LIMIT $limit
+  } ELSE IF $platform {
+    SELECT id, title, content, kind, tenant, group, node, owner, updated_at,
+           search::score(1) AS score
+      FROM resource
+      WHERE search_text @@ $q
+      ORDER BY score DESC LIMIT $limit
+  } ELSE IF $group != NONE {
+    SELECT id, title, content, kind, tenant, group, node, owner, updated_at,
+           search::score(1) AS score
+      FROM resource
+      WHERE search_text @@ $q
+        AND tenant = NONE AND group = $group
+      ORDER BY score DESC LIMIT $limit
+  } ELSE {
+    []
+  };
+  RETURN $hits;
+};
+
+DEFINE FUNCTION OVERWRITE fn::api::search($req: object) -> object {
+  LET $ctx = $req.context.ctx;
+  LET $query = IF type::is_object($req.query) { $req.query } ELSE { {} };
+  LET $raw_q = IF type::is_string($query.q) { string::trim($query.q) } ELSE { "" };
+  IF string::len($raw_q) < 2 {
+    RETURN fn::http::error(400, "invalid_search_query", "q must contain at least 2 characters", {});
+  };
+  -- Query-string values always arrive as strings, so limit needs an explicit
+  -- int coercion; type::int returns NONE for anything that is not numeric.
+  LET $raw_limit = $query.limit;
+  LET $limit = IF type::is_int($raw_limit) {
+    $raw_limit
+  } ELSE IF type::is_string($raw_limit) {
+    type::int($raw_limit)
+  } ELSE {
+    20
+  };
+  IF $limit = NONE OR $limit < 1 OR $limit > 50 {
+    RETURN fn::http::error(400, "invalid_search_limit", "limit must be between 1 and 50", {});
+  };
+  LET $raw_tenant = $query.tenant;
+  LET $slug = IF type::is_string($raw_tenant) { string::trim($raw_tenant) } ELSE { "" };
+
+  LET $tenant = IF $slug != "" {
+    SELECT * FROM ONLY type::record("tenant", $slug)
+  } ELSE IF $ctx.platform_admin {
+    NONE
+  } ELSE IF $ctx.tenant_id != NONE {
+    SELECT * FROM ONLY $ctx.tenant_id
+  } ELSE {
+    NONE
+  };
+  IF $slug != "" AND $tenant = NONE {
+    RETURN fn::http::error(404, "tenant_not_found", "Tenant was not found", { tenant: $slug });
+  };
+
+  IF $tenant = NONE AND !$ctx.platform_admin AND $ctx.group_id = NONE {
+    RETURN fn::http::error(403, "forbidden", "No tenant or group scope is available", {});
+  };
+
+  -- The full-text predicate must stay inside the scoped WHERE clause: filtering
+  -- afterwards in SurrealQL would score every document in the database.
+  LET $hits = fn::search::hits($raw_q, $tenant, $ctx.group_id, $ctx.platform_admin, $limit);
+
+  LET $visible = array::filter($hits, |$r| fn::resource::can_read($ctx.user_node, $r.node));
+  LET $results = array::map($visible, |$r| {
+    id: $r.id,
+    title: $r.title,
+    kind: $r.kind,
+    tenant: $r.tenant,
+    group: $r.group,
+    node: $r.node,
+    score: $r.score,
+    content: $r.content
+  });
+  RETURN fn::http::ok(200, { query: $raw_q, count: array::len($results), results: $results });
+};
+
 DEFINE FUNCTION OVERWRITE fn::api::resource_get($req: object) -> object {
   LET $ctx = $req.context.ctx;
   LET $res_id = fn::resource::resolve($req.params.id);
@@ -240,6 +338,7 @@ DEFINE FUNCTION OVERWRITE fn::api::resource_update($req: object) -> object {
   LET $updated = UPDATE $res_id SET
     title = $title,
     content = $content,
+    search_text = $title + ' ' + $content,
     kind = $rkind,
     updated_at = time::now();
   -- resource_sync_node updates the object-node projection automatically.

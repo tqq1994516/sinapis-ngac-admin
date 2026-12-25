@@ -77,7 +77,8 @@ CREATE ONLY app_user:eve SET
 -- ---------------------------------------------------------------------------
 CREATE ONLY resource:res_acme_handbook SET
   title = "Acme Product Handbook",
-  content = "Customer-facing product handbook and release checklist.",
+  content = "Customer-facing product handbook and release checklist. 客户版产品手册与发布检查清单。",
+  search_text = "Acme Product Handbook Customer-facing product handbook and release checklist. 客户版产品手册与发布检查清单。",
   kind = "document",
   tenant = tenant:acme,
   group = group:nova,
@@ -87,6 +88,7 @@ CREATE ONLY resource:res_acme_handbook SET
 CREATE ONLY resource:res_acme_salary SET
   title = "Acme 2026 Salary Sheet",
   content = "Confidential compensation table for Acme employees.",
+  search_text = "Acme 2026 Salary Sheet Confidential compensation table for Acme employees.",
   kind = "salary",
   tenant = tenant:acme,
   group = group:nova,
@@ -96,6 +98,7 @@ CREATE ONLY resource:res_acme_salary SET
 CREATE ONLY resource:res_acme_restricted SET
   title = "Acme Restricted Audit Report",
   content = "Restricted audit findings requiring the restricted policy class.",
+  search_text = "Acme Restricted Audit Report Restricted audit findings requiring the restricted policy class.",
   kind = "report",
   tenant = tenant:acme,
   group = group:nova,
@@ -105,6 +108,7 @@ CREATE ONLY resource:res_acme_restricted SET
 CREATE ONLY resource:res_globex_runbook SET
   title = "Globex Operations Runbook",
   content = "Day-to-day operations runbook for Globex.",
+  search_text = "Globex Operations Runbook Day-to-day operations runbook for Globex.",
   kind = "document",
   tenant = tenant:globex,
   group = group:nova,
@@ -114,6 +118,7 @@ CREATE ONLY resource:res_globex_runbook SET
 CREATE ONLY resource:res_globex_salary SET
   title = "Globex 2026 Salary Sheet",
   content = "Confidential compensation table for Globex employees.",
+  search_text = "Globex 2026 Salary Sheet Confidential compensation table for Globex employees.",
   kind = "salary",
   tenant = tenant:globex,
   group = group:nova,
@@ -123,6 +128,7 @@ CREATE ONLY resource:res_globex_salary SET
 CREATE ONLY resource:res_nova_shared SET
   title = "Nova Group Security Baseline",
   content = "Shared security baseline readable by Acme and Globex members.",
+  search_text = "Nova Group Security Baseline Shared security baseline readable by Acme and Globex members.",
   kind = "policy",
   tenant = NONE,
   group = group:nova,

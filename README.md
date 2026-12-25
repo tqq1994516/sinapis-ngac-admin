@@ -21,18 +21,20 @@
 │   ├── 30_auth_authz.surql         # RECORD access、$auth middleware、权限辅助
 │   ├── 40_api_services_auth.surql  # 原生身份查询 /auth/me
 │   ├── 41_api_services_ngac.surql  # check / explain / graph、节点与策略边 CRUD
-│   ├── 42_api_services_resources.surql # 资源 CRUD
+│   ├── 42_api_services_resources.surql # 资源 CRUD + BM25 检索
 │   ├── 43_api_services_admin.surql # 集团 / 租户 / 用户开通
 │   ├── 44_api_services_history.surql # VERSION 历史时间线与快照
 │   ├── 45_api_services_tags.surql  # 标签注册、写入、接口与 selector API
 │   ├── 46_graphql_readonly.surql   # GraphQL 只读视图与 $auth 派生上下文
 │   ├── 47_type_ddl.surql          # 原生类型（DEFINE TYPE）请求队列
-│   └── 50_api_routes.surql         # 30 条 DEFINE API 路由
+│   └── 50_api_routes.surql         # 31 条 DEFINE API 路由
 ├── example/seed/                   # 样例组织、策略、资源与 40_typed_tags.surql
 ├── scripts/
 │   ├── import_surql.py             # 按顺序导入，支持 --reset
 │   ├── validate_data.py            # 数据、模型和原生认证边界校验
 │   ├── e2e_test.py                 # 原生 Bearer JWT + Custom API 端到端测试
+│   ├── validate_changes.py         # 原生变更流配置与语义验证
+│   ├── show_changes.py             # 运维侧读取 SHOW CHANGES
 │   └── graphql_test.py             # GraphQL 只读视图、行级权限与查询能力验证
 ├── frontend/
 │   ├── src/lib/surreal-auth.ts     # 原生 signup/signin/续期/revoke/invalidate
@@ -54,6 +56,8 @@
 - **图执行优化**：资源治理使用无属性 `LIGHTWEIGHT govern`；`node` 配置 `INLINE EDGES 128 INLINE REFERENCES 64`，图遍历与 `<~` 反查可命中内联缓存，超容量自动回退索引。
 - **同步事件**：资源创建、标题同步、删除清理由事务内 EVENT 自动完成；策略和资源变更自动写入 `change_event`，不使用非确定性的异步鉴权副作用。
 - **版本历史**：`GET /history/:table/:id` 返回时间线和快照；`?at=` 通过 `SELECT ... VERSION` 读取任意时间点，包括删除前状态；SurrealKV 配置 `retention=90d`，由 compaction 回收过期历史版本。
+- **原生变更流**：`resource / node / assign / assoc / prohibit / app_user / entity_tag` 全部声明 `CHANGEFEED 90d INCLUDE ORIGINAL`，保留每行变更的旧值 JSON Patch 与删除前整行；只经 root 的 `SHOW CHANGES` 读取（`scripts/show_changes.py`），不暴露为业务接口，也不替代带 actor 的 `change_event` 时间线。
+- **全文检索**：`GET /search?q=` 走 `ngac_text` 分析器（class+camel + ngram(2,2)，CJK 2 字即可命中）与 BM25 索引，命中后再逐条过 NGAC 读权限，跨租户与禁令都不会泄漏。
 - **权限审计**：`/ngac/explain` 返回阻塞点、缺失 PC、活跃/过期证据；`/ngac/graph` 支持平台、集团、租户作用域。
 - **CRUD**：节点、策略边和资源，包含环检测、策略对校验、引用保护和 object 节点联动。
 - **多租户**：平台超管跨租户；集团管理员可查看本集团图并配置部分跨租户策略。
@@ -205,7 +209,7 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 - 4.0.0 的 `FUNCTIONS INCLUDE` 不会把 `fn::*` 投影成字段（仅有函数时 Schema 生成直接失败），因此只读能力用视图表达，而不是函数白名单。
 - 行级谓词按行求值，每行都会重建一次上下文；大结果集请配合 `where` / `limit` / 游标分页使用。
 
-## API 概览（30 条 `DEFINE API` 路由）
+## API 概览（31 条 `DEFINE API` 路由）
 
 除 `GET /health` 外，以下路由都要求原生 Bearer JWT。
 
@@ -223,6 +227,7 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 | `POST /ngac/prohibit`、`DELETE /ngac/prohibit/:id` | PROHIBIT 创建 / 删除 |
 | `GET /resources`、`POST /resources` | 资源列表 / 创建 |
 | `GET /resources/:id`、`PATCH /resources/:id`、`DELETE /resources/:id` | 资源查询 / 更新 / 删除 |
+| `GET /search?q=&tenant=&limit=` | 资源标题/正文的 BM25 全文检索，结果按 NGAC 读权限过滤 |
 | `GET /history/:table/:id[?at=RFC3339]` | 资源、节点或策略边的时间线与版本快照 |
 | `GET /tags/types`、`POST /tags/types` | 命名类型列表 / 平台注册 |
 | `GET /tags/definitions`、`POST /tags/definitions` | 标签定义列表 / 平台注册 |
@@ -246,6 +251,8 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 - `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照，以及标签递归校验、日期/引用标量、默认值、接口、selector、原生类型请求队列和权限隔离。
 - `python scripts/apply_types.py [--dry-run]`：用 **root 会话**把已批准的 `DEFINE TYPE` 请求落库；record 用户无法执行 DDL，这是唯一入口。
 - `python scripts/validate_types.py`：校验队列与类型注册表一致（无滞留 approved、applied 都有对应类型、`tag_value`/`tag_kind` 覆盖新标量）。
+- `python scripts/validate_changes.py`：校验 7 张审计表的 `CHANGEFEED 90d INCLUDE ORIGINAL`、样例写入确实进入变更流，并用一次性探针表验证「更新记录旧值 JSON Patch、删除保留整行」语义。
+- `python scripts/show_changes.py --table resource --limit 20`：运维侧读取原生变更流（versionstamp / 动作 / 变更路径），支持 `--since <versionstamp|RFC3339>` 与 `--record`。
 - `python scripts/graphql_test.py`：校验 GraphQL Schema 只有只读视图与 `signIn`/`signUp`、行级可见性与 Custom API 一致、filter/aggregate/游标分页可用；在加固预设下自动记为 SKIP。默认请求 `http://127.0.0.1:18000`，验证只读预设时用 `SURREAL_URL=http://127.0.0.1:18002 python scripts/graphql_test.py`。
 - `cd frontend; npm run lint; npm run build`：前端 TypeScript、ESLint 与生产构建。
 - `cd frontend; npm run test:sdk`：真实 SDK 注册、`WITH REFRESH` token 对、`$auth`、NGAC、资源、封装登出和 revoked refresh 重放失败。

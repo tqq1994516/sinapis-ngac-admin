@@ -223,6 +223,16 @@ DEFINE API OVERWRITE '/resources'
       fn::api::resource_create($request)
     };
 
+DEFINE API OVERWRITE '/search'
+  FOR any
+  PERMISSIONS FULL
+  FOR get
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS FULL
+    THEN {
+      fn::api::search($request)
+    };
+
 DEFINE API OVERWRITE '/resources/:id'
   FOR any
   PERMISSIONS FULL

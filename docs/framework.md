@@ -339,7 +339,7 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 
 ## 8. Custom API 路由与服务
 
-### 8.1 路由清单（30 条 `DEFINE API`）
+### 8.1 路由清单（31 条 `DEFINE API`）
 
 前缀：`/api/ngac/main`。
 
@@ -373,6 +373,7 @@ Custom API 请求只使用 `Authorization: Bearer <原生JWT>`。SurrealDB HTTP 
 | `GET /resources/:id` | 读资源；需 `read` 或 `manage` |
 | `PATCH /resources/:id` | 改资源；需 `write` 或 `manage` |
 | `DELETE /resources/:id` | 删资源并由同步事件清理 object 节点/相关边；需 `delete` 或 `manage` |
+| `GET /search?q=&tenant=&limit=` | `q` ≥ 2 字符，`limit` 1–50；先按作用域跑 BM25 检索，再对每条命中执行 NGAC 读权限过滤 |
 | `GET /history/:table/:id[?at=RFC3339]` | 资源、节点或策略边的 `change_event` 时间线和 `VERSION` 快照；按记录作用域要求审计权限 |
 | `GET /tags/types`、`POST /tags/types` | 已认证用户可读类型；平台超管注册不可变类型版本 |
 | `GET /tags/definitions`、`POST /tags/definitions` | 标签定义读取 / 平台注册；定义可按 `table` 过滤 |
@@ -478,11 +479,40 @@ Custom API 适合写操作和需要 middleware 的受信任上下文；查询侧
 
 ### 8.7 全局 API middleware 与库级常量
 
-`50_api_routes.surql` 顶部有一条 `DEFINE CONFIG OVERWRITE API`，给全部 30 条路由统一挂了 `api::timeout(15s)` 和 CORS 响应头（`Access-Control-Allow-Origin / -Headers / -Methods`）。端点自己的 `MIDDLEWARE` 会在这条全局配置之上叠加，因此 `fn::mw::auth()` 仍然逐路由执行；`/health` 与浏览器预检（`OPTIONS`）落在各路由的 `FOR any PERMISSIONS FULL` 上，不受登录门槛影响。
+`50_api_routes.surql` 顶部有一条 `DEFINE CONFIG OVERWRITE API`，给全部 31 条路由统一挂了 `api::timeout(15s)` 和 CORS 响应头（`Access-Control-Allow-Origin / -Headers / -Methods`）。端点自己的 `MIDDLEWARE` 会在这条全局配置之上叠加，因此 `fn::mw::auth()` 仍然逐路由执行；`/health` 与浏览器预检（`OPTIONS`）落在各路由的 `FOR any PERMISSIONS FULL` 上，不受登录门槛影响。
 
 `20_ngac_core.surql` 顶部用 `DEFINE PARAM` 定义了库级常量：`$ngac_ops`（`read/write/delete/manage`）和 `$max_nesting_depth`（16）。op 词表此前在 `30`、`41`、`43` 各写一遍，嵌套深度在 `25` 写了三遍，现在只有一处定义；改词表或改深度上限不必再翻文件。
 
 `scripts/validate_data.py` 除了原有的一致性断言，还对 6 条热点查询跑 `EXPLAIN` 并要求命中声明索引（`assign_out`、`assoc_in`、`prohibit_out`、`resource_tenant`、`node_kind`、`entity_tag_key`），且计划中不得出现 `TableScan`。这是权限系统里最容易悄悄退化的部分：少一个索引，CI 立刻红。
+
+### 8.8 变更流：`CHANGEFEED` 与 `SHOW CHANGES`
+
+七张审计相关表声明了 `CHANGEFEED 90d INCLUDE ORIGINAL`：`resource`、`node`、`assign`、`assoc`、`prohibit`、`app_user`、`entity_tag`。保留期与 `retention=90d` 对齐，`INCLUDE ORIGINAL` 才让 4.0.0 记录**旧值**：
+
+| 动作 | 变更记录形状（4.0.0 实测） |
+| --- | --- |
+| 创建 | `{update: {整行}}` |
+| 更新 | `{current: {改后整行}, update: [{op:"replace", path:"/n", value:<旧值>}, ...]}` |
+| 删除 | `{delete: {id, original: {删前整行}}}` |
+| DDL | `{define_table: {...}}`、`{define_field: ...}` 等 |
+
+**它替代不了 `change_event`，也不该替代**，三条硬约束都是实测结论：
+
+1. `SHOW CHANGES` 不能出现在 `DEFINE FUNCTION` 体内（`Parse error: Unexpected token CHANGES`），也不能出现在 `DEFINE API ... THEN` 块里（`Unexpected token FOR`）。它只能在 root/owner 的 `/sql` 顶层执行，因此**无法挂到受 NGAC 保护的接口后面**。
+2. 变更记录里没有 actor、tenant、group。`/history` 的授权判定依赖这三者（“租户管理员才能看本租户记录的审计”），而变更流只知道“这一行变了”。
+3. 变更流按表/库顺序追加，按记录 id 检索要全表扫；`change_event` 有 `(target, at)` 索引，正好补这个位置。
+
+所以分工是：`change_event` 是**接口可见的业务时间线**（谁、哪个作用域、什么动作，供 `/history` 授权与展示），`CHANGEFEED` 是**只有运维能读的取证层**（字段级旧值、删除前整行、单调 versionstamp，可回放）。`scripts/validate_changes.py` 把这两层的关系钉在 CI 里：表定义必须带 `CHANGEFEED ... INCLUDE ORIGINAL`、样例写入必须真的进流、并用一次性探针表验证「更新记旧值、删除留整行」。日常读取用 `scripts/show_changes.py --table resource --limit 20`，支持 `--since <versionstamp|RFC3339>` 与 `--record`。
+
+### 8.9 全文检索：单列投影 + BM25
+
+`GET /search?q=` 建在 `resource.search_text` 上，一个 `DEFINE ANALYZER ngac_text`（`TOKENIZERS class, camel` + `FILTERS lowercase, ngram(2,2)`）配一个 `FULLTEXT ... BM25(1.2,0.75)` 索引。三个实现约束：
+
+- **4.0.0 只接受单列 `FULLTEXT` 索引**（多列报 `Expected one column, found 2`），所以标题与正文投影进 `search_text`，由资源服务函数在创建/更新时写入，`validate_data.py` 断言 `search_text == title + ' ' + content` 防止漂移。没有用 EVENT 维护：`resource_change_event` 监听所有 UPDATE，事件里再写一行会凭空多出一条时间线。
+- **CJK 需要 ngram**：`class` 分词器把连续中文当一个 token（`财务手册` 是一个词），查询 `财务` 根本不匹配；`ngram(2,2)` 让二字子串可命中，同时保持英文召回。代价是分词量约为词数的 2 倍。
+- **MATCHES 运算符只能吃函数参数**：`@@ $q` 可行；`LET $q2 = $q` 后再用会报 `stale IR id: ir_lower::expr: value`，`@1@ <string>$q` 会丢掉 MATCHES 子句（`no MATCHES clause found`），`$req.query.q` 也不行。因此拆成 `fn::search::hits($q, $tenant, $group, $platform, $limit)`（只做检索，`$q` 是形参）和 `fn::api::search($req)`（校验、作用域、NGAC 过滤、投影）。
+
+检索顺序固定为「作用域过滤 → 全文匹配 → NGAC 读权限」：全文谓词必须待在 `WHERE` 里，事后在 SurrealQL 里过滤会把全库打分一遍；命中后再逐条 `fn::resource::can_read`，所以跨租户文档和 PROHIBIT 掉的文档都不会出现在结果里（e2e 有对应用例）。`limit` 来自查询串，永远是字符串，需要 `type::int()` 显式转换，非数字返回 `invalid_search_limit`。
 
 ## 9. SurrealDB 4.0.0 实现注意事项（已落到代码）
 

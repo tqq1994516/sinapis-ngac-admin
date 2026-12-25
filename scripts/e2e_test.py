@@ -585,6 +585,73 @@ def main() -> int:
                              "resource:res_globex_salary", "resource:res_nova_shared"}.issubset(set(ids)),
           "platform superadmin resource list spans all tenants", payload)
 
+    # ------------------------------------------------------------------ search
+    section("Full-text search over scoped resources")
+
+    status, payload = api("GET", "/search?q=handbook", token=alice)
+    hits = data_of(payload).get("results", [])
+    check(status == 200 and any(h.get("id") == "resource:res_acme_handbook" for h in hits)
+          and all(isinstance(h.get("score"), (int, float)) for h in hits),
+          "member finds a scoped document by full-text with a BM25 score", payload)
+
+    status, payload = api("GET", "/search?q=" + urllib.parse.quote("产品手册"), token=alice)
+    hits = data_of(payload).get("results", [])
+    check(status == 200 and any(h.get("id") == "resource:res_acme_handbook" for h in hits),
+          "CJK substring matches through the ngram analyzer", payload)
+
+    status, payload = api("GET", "/search?q=salary", token=carol)
+    ids = {h.get("id") for h in data_of(payload).get("results", [])}
+    check(status == 200 and ids == {"resource:res_acme_salary"},
+          "tenant admin search is scoped to the own tenant", payload)
+
+    status, payload = api("GET", "/search?q=salary", token=superadmin)
+    ids = {h.get("id") for h in data_of(payload).get("results", [])}
+    check(status == 200 and {"resource:res_acme_salary", "resource:res_globex_salary"} <= ids,
+          "platform superadmin search spans tenants", payload)
+
+    status, payload = api("GET", "/search?q=runbook", token=carol)
+    check(status == 200 and data_of(payload).get("count") == 0,
+          "search never leaks another tenant's document", payload)
+
+    status, payload = api("GET", "/search?q=handbook", token=bob)
+    check(status == 200 and data_of(payload).get("count") == 0,
+          "NGAC prohibition removes a full-text hit the caller may not read", payload)
+
+    status, payload = api("GET", "/search?q=a", token=alice)
+    check(status == 400 and error_code(payload) == "invalid_search_query", "search rejects a one-character query", payload)
+    status, payload = api("GET", "/search?q=handbook&limit=99", token=alice)
+    check(status == 400 and error_code(payload) == "invalid_search_limit", "search rejects an out-of-range limit", payload)
+    status, payload = api("GET", "/search?q=handbook&tenant=globex", token=alice)
+    check(status == 200 and data_of(payload).get("count") == 0,
+          "explicit tenant scope overrides the caller's own tenant", payload)
+    status, payload = api("GET", "/search?q=handbook&tenant=nope", token=alice)
+    check(status == 404 and error_code(payload) == "tenant_not_found", "search rejects an unknown tenant", payload)
+    status, payload = api("GET", "/search?q=handbook&tenant=acme", token=carol)
+    check(status == 200 and data_of(payload).get("count") >= 1, "search accepts an explicit own-tenant scope", payload)
+
+    # Search must follow writes without a reindex step.
+    status, payload = api("POST", "/resources",
+                          {"title": f"Searchable {run}", "content": "zebra quarterly 预算说明", "oa": "node:oa_acme_docs", "tenant": "acme"},
+                          carol)
+    search_res = data_of(payload).get("resource", {}).get("id")
+    check(status == 201 and isinstance(search_res, str), "resource created for the search round-trip", payload)
+    status, payload = api("GET", "/search?q=zebra", token=carol)
+    check(status == 200 and any(h.get("id") == search_res for h in data_of(payload).get("results", [])),
+          "a freshly written resource is searchable immediately", payload)
+    if isinstance(search_res, str):
+        status, payload = api("PATCH", f"/resources/{search_res}", {"content": "giraffe revised"}, carol)
+        check(status == 200, "search fixture resource is updated", payload)
+        status_old, payload_old = api("GET", "/search?q=zebra", token=carol)
+        status_new, payload_new = api("GET", "/search?q=giraffe", token=carol)
+        check(status_old == 200 and status_new == 200
+              and data_of(payload_old).get("count") == 0
+              and any(h.get("id") == search_res for h in data_of(payload_new).get("results", [])),
+              "search_text follows content updates", {"before": payload_old, "after": payload_new})
+        check(api("DELETE", f"/resources/{search_res}", token=carol)[0] == 200, "search fixture resource is deleted")
+        status, payload = api("GET", "/search?q=giraffe", token=carol)
+        check(status == 200 and data_of(payload).get("count") == 0,
+              "deleted resources drop out of the index", payload)
+
     # ------------------------------------------------------------------ typed tags
     section("Typed tag registry, recursive validation, interfaces and selectors")
 
