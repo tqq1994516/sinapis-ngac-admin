@@ -121,20 +121,17 @@ export async function renewSession() {
 }
 
 /**
- * The only logout method exposed to the UI.
- *
- * The database endpoint marks this account offline and revokes all known
- * unexpired access-token jtis. The SDK then revokes the current refresh grant
- * and clears its connection. Logout therefore covers every active device for
- * this account, not just the current browser tab.
+ * One encapsulated logout flow for either the current session or every session.
+ * The database performs the security state change; the SDK then revokes the
+ * current refresh grant and clears this connection.
  */
-export async function logout() {
+async function logoutAt(path: "/auth/logout" | "/auth/logout-all") {
   let tokens = currentTokens;
   let databaseLoggedOut = false;
   const warnings: string[] = [];
 
   const requestDatabaseLogout = async (accessToken: string) => {
-    const response = await fetch(`${surrealConfig.apiBase}/auth/logout`, {
+    const response = await fetch(`${surrealConfig.apiBase}${path}`, {
       method: "POST",
       headers: { Authorization: `Bearer ${accessToken}` },
     });
@@ -188,6 +185,14 @@ export async function logout() {
     revoked: refreshRevoked,
     warning: warnings.length ? warnings.join(" | ") : null,
   };
+}
+
+export async function logout() {
+  return logoutAt("/auth/logout");
+}
+
+export async function logoutAll() {
+  return logoutAt("/auth/logout-all");
 }
 
 export function getTokens() {

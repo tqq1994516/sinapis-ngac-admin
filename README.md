@@ -22,17 +22,17 @@ flowchart TB
 
     subgraph DATABASE["主实例 · SurrealDB 4.0 · ngac / main"]
         direction TB
-        AUTH["原生 RECORD access<br/>app_user + WITH REFRESH<br/>登录状态 · 最后登录时间 · jti 撤销"]
+        AUTH["原生 RECORD access<br/>auth_session + WITH REFRESH<br/>独立会话 · 最后登录时间 · jti 撤销"]
         API["DEFINE API<br/>方法级 PERMISSIONS + Middleware"]
         SERVICE["fn::* 数据库服务<br/>CRUD · Search · Tags · History · Admin"]
         POLICY["统一权限判定<br/>route_policy · row_scope · field_policy<br/>NGAC check / explain"]
         GRAPH[("NGAC 策略图<br/>node · assign · assoc · prohibit · govern")]
-        DATA[("组织与业务数据<br/>group · tenant · app_user · resource<br/>tag_type · entity_tag")]
+        DATA[("组织与业务数据<br/>group · tenant · app_user · auth_session · resource<br/>tag_type · entity_tag")]
         AUTO["同步 EVENT + CHANGEFEED<br/>资源节点联动 · change_event 时间线"]
         HISTORY[("Versioned SurrealKV<br/>VERSION 快照 · retention 90d")]
         DDL["type_ddl 申请与审批<br/>同步结果 · 失败回执 · 幂等重试"]
 
-        AUTH -->|"认证后的 $auth"| API
+        AUTH -->|"认证后的 $auth + $auth.user"| API
         API --> SERVICE
         API --> POLICY
         SERVICE --> POLICY
@@ -59,7 +59,7 @@ flowchart TB
     NATIVE["本实例数据库级 EDITOR /sql<br/>仅执行一条 DEFINE TYPE OVERWRITE"]
 
     SDK -->|"原生注册 / 登录 / 续期 / refresh 撤销"| AUTH
-    HTTP -->|"业务请求 + /auth/logout"| API
+    HTTP -->|"业务请求 + 会话管理 / 登出"| API
     UI -. 可选只读查询 .-> GQL
     GQLPOLICY -. 同一框架与权限语义 .-> POLICY
     DDL -->|"唯一扩展调用"| WASM
@@ -76,7 +76,7 @@ flowchart TB
     class WASM,NATIVE extension;
 ```
 
-核心边界：**JS SDK 负责原生注册、登录、续期和 grant 撤销；业务与数据库登出统一经过 Custom API。`app_user` 记录账号级登录状态和 jti 撤销元数据，基础表不直接暴露；GraphQL 只提供独立只读视图；运行时类型 DDL 只能经 Surrealism 扩展同步执行。**
+核心边界：**JS SDK 负责原生注册、登录、续期和 grant 撤销；业务、会话查询与数据库登出统一经过 Custom API。每次登录创建一条 `auth_session`，原生 token 身份稳定指向该会话，业务账号由 `session.user` 关联；当前设备与全设备登出分别控制。基础表不直接暴露，GraphQL 只提供独立只读视图，运行时类型 DDL 只能经 Surrealism 扩展同步执行。**
 
 ## 目录结构
 
@@ -89,9 +89,9 @@ flowchart TB
 │   ├── 15_events.surql             # 同步资源生命周期事件与 change_event 时间线
 │   ├── 20_ngac_core.surql          # NGAC 闭包、决策、explain 核心函数
 │   ├── 25_tag_core.surql           # 标签 Schema/递归值校验、权限与 selector
-│   ├── 30_auth_authz.surql         # RECORD access、$auth middleware、权限辅助
+│   ├── 30_auth_authz.surql         # RECORD access、auth_session、$auth middleware、权限辅助
 │   ├── 34_policy.surql             # 路由 / 行 / 字段三层策略表与库内校验函数
-│   ├── 40_api_services_auth.surql  # 原生身份查询 /auth/me
+│   ├── 40_api_services_auth.surql  # 身份、会话列表、当前设备与全设备登出
 │   ├── 41_api_services_ngac.surql  # check / explain / graph、节点与策略边 CRUD
 │   ├── 42_api_services_resources.surql # 资源 CRUD + BM25 检索
 │   ├── 43_api_services_admin.surql # 集团 / 租户 / 用户开通
@@ -100,7 +100,7 @@ flowchart TB
 │   ├── 46_graphql_readonly.surql   # GraphQL 只读视图与 $auth 派生上下文
 │   ├── 47_type_ddl.surql          # 结构化类型申请、审批与唯一扩展执行器调用
 │   ├── 48_tag_lifecycle.surql     # Tag 类型废弃、全量预检、迁移与审计
-│   ├── 50_api_routes.surql         # 39 条 DEFINE API 路由（方法级 PERMISSIONS 钩子）
+│   ├── 50_api_routes.surql         # 41 条 DEFINE API 路由（方法级 PERMISSIONS 钩子）
 │   └── 51_api_policy_routes.surql  # /auth/routes 清单 + /admin/routes|scopes|fields 配置
 ├── example/seed/                   # 样例组织、策略、资源与 40_typed_tags.surql
 ├── scripts/
@@ -128,9 +128,9 @@ flowchart TB
 
 ## 功能特性
 
-- **原生认证与账号状态**：`DEFINE ACCESS app_user ON DATABASE TYPE RECORD ... WITH REFRESH`；JS SDK 负责注册、登录、token 恢复与续期、`revoke()` 和 `invalidate()`。`app_user` 直接维护 `login_state`、`last_login_at` 和未过期 access jti 摘要，不新增认证状态表，也不保存原始 token。
-- **Custom API 与即时登出**：所有受保护请求使用 `Authorization: Bearer <原生JWT>`，middleware 只信任 `$auth`。`POST /auth/logout` 将账号置为 offline 并撤销全部未过期 jti，使全设备 access 立即失效；前端随后撤销 refresh grant 并清理 SDK 连接。
-- **原生身份接口**：`GET /auth/me` 返回 `$auth` 对应的用户安全投影与 NGAC 上下文，不暴露 jti 摘要或密码哈希；`GET /auth/routes` 返回当前调用者的页面和接口清单。
+- **原生认证与多设备会话**：`DEFINE ACCESS app_user ON DATABASE TYPE RECORD ... WITH REFRESH` 的 SIGNUP/SIGNIN 返回 `auth_session`；JS SDK 负责注册、登录、token 恢复与续期、`revoke()` 和 `invalidate()`。每次登录创建独立会话，原生 access JWT 的 `ID` 与 refresh grant subject 都稳定指向该会话；`auth_session` 保存设备级状态、到期/退出时间和未过期 access jti 摘要，`app_user` 保存账号资料及在线状态投影，不保存原始 token。
+- **Custom API 与分级即时登出**：所有受保护请求使用 `Authorization: Bearer <原生JWT>`，middleware 只信任 `$auth` 并通过 `$auth.user` 获取账号。`POST /auth/logout` 只退出当前会话，`POST /auth/logout-all` 退出账号全部会话；offline 会话的 access 与 refresh 都立即被拒绝，其他在线设备不受影响。前端封装随后撤销当前 refresh grant 并清理 SDK 连接。
+- **原生身份与会话接口**：`GET /auth/me` 返回账号安全投影、当前 session 安全投影和 NGAC 上下文；`GET /auth/sessions` 只返回本账号的脱敏会话列表并标记 `current/active`；`GET /auth/routes` 返回当前调用者的页面和接口清单。密码哈希与 jti 摘要均不暴露。
 - **数据驱动的三层策略**：`route_policy`（`api:<method>:<path>` / `ui:<screen>`，mode 可为 authenticated / platform / tenant_admin / group_admin / ngac / never）由 `DEFINE API ... FOR <method> PERMISSIONS WHERE fn::route::allow('<key>')` 在每个方法上执裁；`row_scope`（ngac / tenant / all / none）决定服务函数的行范围；`field_policy`（read_role + mask/hide、write_role=none → `403 field_forbidden`）决定列掩码与可写性。三者都是表数据，改一行即生效，无需重启或部署。
 - **前端零硬编码路由**：`GET /auth/routes` 返回数据库为当前调用者裁剪出的屏幕清单，前端 `RequireRoute` / `PolicyGate` 只渲染清单里的页面与区块，直接输入 URL 也会落到「无权限」面板；导航项同样来自清单。
 - **NGAC 鉴权**：PC / UA / OA / object 节点与 ASSIGN / ASSOC / PROHIBIT 三类边；支持永久和有限期授权/禁止。普通 `check()` 只返回精简决策，`explain()` 才计算完整闭包与阻塞证据；递归共享统一时间戳，PC 覆盖使用一次多源 BFS。
@@ -261,14 +261,16 @@ fetch(`${apiBase}/resources`, {
   headers: { Authorization: `Bearer ${tokens.access}` },
 });
 
-// 页面只调用封装 logout()：数据库登出 → revoke(tokens) → invalidate()
-await logout();
+// 页面只调用封装：数据库状态变更 → revoke(tokens) → invalidate()
+await logout();       // 当前设备
+// await logoutAll(); // 或退出账号的全部设备
 ```
 
-- access 默认 15 分钟，refresh grant/session 默认 30 天。
-- SDK 自动续期并轮换 refresh；`auth` 事件同步最新 token 对给 Custom API client。登录和 refresh 更新 `last_login_at`，普通业务请求不重复更新时间。
-- `POST /auth/logout` 将账号置为 offline 并撤销全部未过期 access jti，使其他设备上的已签发 token 也立即失效；随后 `revoke()` 撤销当前 refresh grant，`invalidate()` 清理当前 SDK 连接。
-- 重新登录不会复活旧 jti；过期摘要由后续认证请求清理，原始 token 永不入库。
+- access 默认 15 分钟，refresh grant/session 默认 30 天。每次 SIGNUP/SIGNIN 创建新的 `auth_session`；refresh 只轮换 token，不新增设备，也不改变 token 的会话 ID。
+- SDK 自动续期并轮换 refresh；`auth` 事件同步最新 token 对给 Custom API client。登录和 refresh 更新当前会话的 `last_login_at`，普通业务请求不重复更新时间。
+- `POST /auth/logout` 只 offline 当前会话并撤销其未过期 access jti；其他在线会话不受影响。`POST /auth/logout-all` offline 本账号全部会话，使所有设备的 access 与 refresh 立即不可用。
+- 两种前端封装都会随后 `revoke()` 当前 refresh grant、`invalidate()` 清理当前 SDK 连接；全设备登出不依赖当前 SDK 能否枚举其他设备的 grant，而是由数据库在 AUTHENTICATE 阶段拒绝 offline 会话。
+- 重新登录创建新会话，不会复活旧会话或旧 jti；过期摘要由后续认证请求清理，原始 token 永不入库。
 - 原生 grant 的 `ACCESS ... PURGE` / `ACCESS ... REVOKE` 属于管理运维操作，不暴露为业务 Custom API。
 
 curl 场景可用原生 `/signin` 获取 JWT，完整示例见 [docs/example.md](docs/example.md)。
@@ -305,19 +307,21 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 
 - 视图是 `AS SELECT`，只有查询能力；Schema 里的 mutation 只有原生 `signIn` / `signUp`，没有 `create*/update*/delete*`。
 - 基础表仍是 `PERMISSIONS NONE`，不进入 Schema；视图权限表达式里调用的函数保留定义者执行上下文，所以 NGAC 图仍可遍历而客户端读不到图。
-- GraphQL 没有 middleware，`fn::gql::principal()` 只从 `$auth` 重建轻量用户身份；资源行权限不为每行计算用不到的平台超管闭包。需要管理角色的节点和标签视图继续使用完整 `fn::gql::ctx()`，两者都忽略 `X-Tenant`。
+- GraphQL 没有 middleware，`fn::gql::principal()` 校验 `$auth` 对应的 online 会话，并通过 `$auth.user` 重建轻量用户身份；资源行权限不为每行计算用不到的平台超管闭包。需要管理角色的节点和标签视图继续使用完整 `fn::gql::ctx()`，两者都忽略 `X-Tenant`。
 - 4.0.0 的 `FUNCTIONS INCLUDE` 不会把 `fn::*` 投影成字段（仅有函数时 Schema 生成直接失败），因此只读能力用视图表达，而不是函数白名单。
 - 行级谓词仍按行求值；大结果集请配合 `where` / `limit` / 游标分页使用。
 
-## API 概览（39 条 `DEFINE API` 路由）
+## API 概览（41 条 `DEFINE API` 路由）
 
 除 `GET /health` 外，以下路由都要求原生 Bearer JWT；每个方法都带 `PERMISSIONS WHERE fn::route::allow('<key>')` 钩子，先在路由层裁决，再进 middleware 与服务函数。
 
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /health` | 公开健康检查 |
-| `GET /auth/me` | 当前原生用户、登录状态、最后登录时间与 NGAC 上下文（含 `routes` 屏幕清单） |
-| `POST /auth/logout` | 账号置为 offline 并撤销全部未过期 access jti，实现全设备即时登出 |
+| `GET /auth/me` | 当前账号安全投影、当前会话安全投影、登录时间与 NGAC 上下文（含 `routes` 屏幕清单） |
+| `GET /auth/sessions` | 本账号的脱敏多设备会话列表，标记 `current/active` |
+| `POST /auth/logout` | 当前会话置为 offline 并撤销其未过期 access jti，实现当前设备即时登出 |
+| `POST /auth/logout-all` | 本账号全部会话置为 offline 并撤销各自 access jti，实现全设备即时登出 |
 | `GET /auth/routes` | 当前调用者可访问的 UI / API 清单，前端路由据此渲染 |
 | `GET /admin/routes`、`POST /admin/routes` | 路由策略列表 / upsert（仅平台超管） |
 | `GET /admin/scopes`、`POST /admin/scopes` | 行范围策略列表 / upsert（仅平台超管） |
@@ -355,7 +359,7 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 ## 测试与 CI
 
 - `python scripts/import_surql.py [--reset]`：按 schema → tag schema/events → NGAC/tag core → auth → services → routes → seed 顺序导入，每条都是可重复执行的当前状态。
-- `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生认证边界和标签类型/值，断言 39 条路由且**每条方法都被 `fn::route::allow()` 钩住**，并对 6 条热点权限查询断言命中声明索引（不得退化为 `TableScan`）。
+- `python scripts/validate_data.py`：检查样例完整性、轻量边、内联缓存、版本读取、原生会话边界和标签类型/值，断言 41 条路由且**每条方法都被 `fn::route::allow()` 钩住**，并对 7 条热点权限/会话查询断言命中声明索引（不得退化为 `TableScan`）。
 - `python scripts/e2e_test.py`：覆盖 NGAC 决策、审计、图、CRUD、同步事件、历史快照、标签递归校验、日期/引用标量、默认值、接口、selector、**类型废弃/老数据兼容/dry-run/全量迁移/失败中止与迁移审计**、原生类型请求队列和权限隔离，以及**三层策略的库内执裁**（清单因用户而异、`mode=ngac` 走图、匿名 401 而非 403、成员 403、路由开关即时生效、字段掩码/隐藏随角色变化、写守卫返回 `field_forbidden`、行范围策略切换）。
 - `python scripts/install_extension.py`：重算必需 `.surli` 的 MANIFEST digest，安装 `ext::ngac_ddl`、bucket、ABI 5 BINDINGS 和最小网络/函数能力。
 - `python scripts/verify_extension.py`：在独立 probe 实例验证数据库 EDITOR 的 IAM/跨库隔离、INFO 秘密保护、无任意 SQL 导出、同步建枚举/复合类型，以及注入在 HTTP 前被拒绝。
@@ -364,7 +368,7 @@ curl -s -X POST http://127.0.0.1:18002/graphql \
 - `python scripts/show_changes.py --table resource --limit 20`：运维侧读取原生变更流（versionstamp / 动作 / 变更路径），支持 `--since <versionstamp|RFC3339>` 与 `--record`。
 - `python scripts/graphql_test.py`：校验 GraphQL Schema 只有只读视图与 `signIn`/`signUp`、行级可见性与 Custom API 一致、filter/aggregate/游标分页可用；在加固预设下自动记为 SKIP。默认请求 `http://127.0.0.1:18000`，验证只读预设时用 `SURREAL_URL=http://127.0.0.1:18002 python scripts/graphql_test.py`。
 - `cd frontend; npm run lint; npm run build`：前端 TypeScript、ESLint 与生产构建。
-- `cd frontend; npm run test:sdk`：真实 SDK 注册、`WITH REFRESH` token 对、登录时间更新、普通请求不重复写入、token 元数据保护、`$auth`、NGAC、资源、access 即时失效、refresh 防重放和重新登录不复活旧 token。
+- `cd frontend; npm run test:sdk`：用两个独立 SDK 连接验证真实注册与 `WITH REFRESH`、refresh 保持同一会话且不新增设备、当前设备登出不影响另一设备、旧 refresh 防重放、重新登录创建新会话且不复活旧 token，以及全设备登出后所有 access/refresh 立即失效；同时覆盖登录时间、token 元数据保护、NGAC 与资源调用。
 - GitHub Actions 在 Runner 临时目录启动 **versioned SurrealKV + `retention=90d`**，安装必需扩展，并用隔离 probe 实例验证权限边界，再执行相同的数据、历史、标签与前端验证；`graphql` 作业单独用不安装高权限扩展的只读查询预设启动 18003 并运行 GraphQL 套件。
 
 ## GitHub Pages

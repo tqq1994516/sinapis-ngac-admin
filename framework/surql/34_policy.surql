@@ -87,7 +87,7 @@ DEFINE FUNCTION OVERWRITE fn::route::allow($key: string) -> bool {
   IF $p.enabled != true {
     RETURN false;
   };
-  LET $user = SELECT * FROM ONLY $auth;
+  LET $user = SELECT * FROM ONLY $auth.user;
   IF $p.mode = "ngac" {
     IF $p.node = NONE OR $p.op = NONE OR $user = NONE {
       RETURN false;
@@ -98,7 +98,7 @@ DEFINE FUNCTION OVERWRITE fn::route::allow($key: string) -> bool {
 };
 
 -- Evaluate an already-fetched policy for the manifest. This avoids repeating the
--- policy lookup and $auth user query for every row; PERMISSIONS still uses allow().
+-- policy lookup and session-to-account query for every row; PERMISSIONS still uses allow().
 DEFINE FUNCTION OVERWRITE fn::route::manifest_allow($ctx: object, $p: object) -> bool {
   IF $p.mode = "ngac" {
     IF $p.node = NONE OR $p.op = NONE OR $ctx.user_node = NONE {

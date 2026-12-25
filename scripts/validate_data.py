@@ -102,6 +102,7 @@ def main() -> int:
         nodes = sql("SELECT * FROM node;")[0]
         resources = sql("SELECT * FROM resource;")[0]
         users = sql("SELECT * FROM app_user;")[0]
+        sessions = sql("SELECT * FROM auth_session;")[0]
         tenants = sql("SELECT * FROM tenant;")[0]
         groups = sql("SELECT * FROM group;")[0]
         assigns = sql("SELECT * FROM assign;")[0]
@@ -132,7 +133,7 @@ def main() -> int:
         return 2
 
     print("== Imported data summary ==")
-    print(f"  groups={len(groups)} tenants={len(tenants)} app_users={len(users)} nodes={len(nodes)}")
+    print(f"  groups={len(groups)} tenants={len(tenants)} app_users={len(users)} auth_sessions={len(sessions)} nodes={len(nodes)}")
     print(f"  resources={len(resources)} assign={len(assigns)} assoc={len(assocs)} prohibit={len(prohibits)}")
     print(f"  govern={len(governs)} change_events={len(change_events)}")
     print(f"  tag_types={len(tag_types)} tag_definitions={len(tag_definitions)} "
@@ -151,6 +152,16 @@ def main() -> int:
 
     # --- versioned storage and graph execution capabilities -------------------
     table_definitions = db_info.get("tables", {})
+    session_fields = sql("(INFO FOR TABLE auth_session).fields;")[0] or {}
+    account_fields = sql("(INFO FOR TABLE app_user).fields;")[0] or {}
+    check("auth_session" in table_definitions
+          and {"user", "login_state", "last_login_at", "expires_at", "logout_at", "auth_tokens", "created_at"} <= set(session_fields)
+          and "auth_tokens" not in account_fields and "auth_session" in app_user_access
+          and "PERMISSIONS NONE" in table_definitions.get("auth_session", "")
+          and "CHANGEFEED" not in table_definitions.get("auth_session", ""),
+          "native access returns closed auth_session rows without token-history retention",
+          {"session_fields": sorted(session_fields), "account_fields": sorted(account_fields),
+           "session_table": table_definitions.get("auth_session")})
     check("INLINE EDGES 128" in table_definitions.get("node", "")
           and "INLINE REFERENCES 64" in table_definitions.get("node", ""),
           "node enables inline edge and reference caches", table_definitions.get("node"))
@@ -169,6 +180,7 @@ def main() -> int:
         ("resource by tenant", "SELECT * FROM resource WHERE tenant = tenant:acme", "resource_tenant"),
         ("node by kind", 'SELECT * FROM node WHERE kind = "ua"', "node_kind"),
         ("entity_tag by key", 'SELECT * FROM entity_tag WHERE key = "department"', "entity_tag_key"),
+        ("auth_session by user", "SELECT * FROM auth_session WHERE user = app_user:alice", "auth_session_user"),
     ):
         operators = plan_operators(sql(query + " EXPLAIN;")[0])
         check(f"IndexScan:{index}" in operators and not any(o.startswith("TableScan") for o in operators),
@@ -191,11 +203,12 @@ def main() -> int:
           and all(r in SUPPORTED_TAG_PRIMITIVES or r.startswith("record<") for r in primitive_refs),
           "tag definitions use named types or only supported tag primitives", primitive_refs)
     apis = db_info.get("apis", {})
-    check(len(apis) == 39 and {
-        "/auth/logout", "/auth/routes", "/admin/routes", "/admin/scopes", "/admin/fields",
+    check(len(apis) == 41 and {
+        "/auth/logout", "/auth/logout-all", "/auth/sessions", "/auth/routes",
+        "/admin/routes", "/admin/scopes", "/admin/fields",
         "/tags/types/:id", "/tags/types/:id/deprecate", "/tags/types/:id/migrate",
     } <= set(apis),
-          "all 39 Custom API routes including account logout and tag lifecycle endpoints are registered",
+          "all 41 Custom API routes including session management and tag lifecycle endpoints are registered",
           sorted(apis))
     check(all("fn::route::allow(" in str(definition) for definition in apis.values()),
           "every Custom API route is gated by a fn::route::allow() permission hook",
@@ -271,7 +284,7 @@ def main() -> int:
               for definition in gql_tables.values()),
           "every gql_ view is read-only: AS SELECT with create/update/delete NONE", gql_tables)
     check(all("PERMISSIONS NONE" in table_definitions.get(name, "")
-              for name in ("resource", "node", "entity_tag", "assign", "assoc", "prohibit", "app_user")),
+              for name in ("resource", "node", "entity_tag", "assign", "assoc", "prohibit", "app_user", "auth_session")),
           "base tables stay PERMISSIONS NONE behind the views",
           {name: table_definitions.get(name) for name in ("resource", "node", "entity_tag")})
     check(len(entity_tags) == 17 and len(entity_interfaces) == 1,

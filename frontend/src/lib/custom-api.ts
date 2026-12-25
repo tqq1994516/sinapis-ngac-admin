@@ -108,8 +108,20 @@ export interface RouteManifest {
   generated_at?: string;
 }
 
+export interface AuthSession {
+  id: string;
+  login_state: "online" | "offline";
+  last_login_at: string;
+  expires_at: string;
+  logout_at?: string | null;
+  created_at: string;
+  current: boolean;
+  active: boolean;
+}
+
 export interface MeResponse {
   context: {
+    session_id: string;
     user_id: string;
     username: string;
     name: string;
@@ -133,6 +145,7 @@ export interface MeResponse {
     node: string;
     created_at?: string;
   };
+  session: AuthSession;
   routes?: RouteManifest;
 }
 
@@ -213,6 +226,7 @@ export interface GraphResponse {
 
 export const customApi = {
   me: () => request<MeResponse>("/auth/me"),
+  sessions: () => request<{ total: number; sessions: AuthSession[] }>("/auth/sessions"),
 
   resources: (kind = "") =>
     request<{ count: number; resources: ResourceItem[] }>(

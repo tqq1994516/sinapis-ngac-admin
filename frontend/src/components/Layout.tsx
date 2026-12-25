@@ -1,7 +1,7 @@
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import { Database, LayoutDashboard, LogOut, SlidersHorizontal } from "lucide-react";
 import { useState } from "react";
-import { logout, surrealConfig } from "@/lib/surreal-auth";
+import { logout, logoutAll, surrealConfig } from "@/lib/surreal-auth";
 import { useRoutePolicy } from "@/lib/route-policy";
 
 /**
@@ -21,10 +21,10 @@ export const Layout = () => {
   const [busy, setBusy] = useState(false);
   const [logoutWarning, setLogoutWarning] = useState("");
 
-  async function handleLogout() {
+  async function handleLogout(allDevices = false) {
     setBusy(true);
     try {
-      const result = await logout();
+      const result = allDevices ? await logoutAll() : await logout();
       setLogoutWarning(result.warning ?? "");
       navigate("/", { replace: true });
     } finally {
@@ -78,7 +78,15 @@ export const Layout = () => {
               disabled={busy}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
             >
-              <LogOut size={15} /> 登出
+              <LogOut size={15} /> 当前设备登出
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLogout(true)}
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
+            >
+              <LogOut size={15} /> 全设备登出
             </button>
           </div>
         </div>

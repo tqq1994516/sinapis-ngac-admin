@@ -150,9 +150,9 @@ curl -sS "$BASE/auth/me" \
   -H "Authorization: Bearer $ACCESS" | python -m json.tool
 ```
 
-原生 `/signin` 响应包含 `code`、`details` 和 `token`；本项目的 `WITH REFRESH` 配置使 `token` 为 `{access, refresh}` 对象。这里仅取 `token.access` 用于 curl 业务接口演示。登录成功后 `app_user.login_state = online`，并更新 `last_login_at`；原生 refresh 也会登记新 jti 并更新时间，普通业务请求不会重复更新时间。
+原生 `/signin` 响应包含 `code`、`details` 和 `token`；本项目的 `WITH REFRESH` 配置使 `token` 为 `{access, refresh}` 对象。这里仅取 `token.access` 用于 curl 业务接口演示。每次登录创建一条 `auth_session`，并把它与账号的 `login_state` 投影设为 online；原生 refresh 复用同一会话、登记新 jti 并更新时间，普通业务请求不会重复更新时间。
 
-完整 token 对和自动续期请使用 `frontend/` 中的 JS SDK。封装登出先调用 `POST /auth/logout`，把账号置为 offline 并撤销全部未过期 access jti，再执行原生 `revoke()` 与 `invalidate()`；这是账号级全设备即时登出。
+可用 `GET /auth/sessions` 查看本账号的脱敏设备会话。完整 token 对和自动续期请使用 `frontend/` 中的 JS SDK：`logout()` 调用 `POST /auth/logout` 只退出当前会话，`logoutAll()` 调用 `POST /auth/logout-all` 退出账号全部会话；两者随后都执行原生 `revoke()` 与 `invalidate()`。offline 会话的 access 和 refresh 都会立即被数据库拒绝。
 
 ### 5.2 NGAC 决策与审计
 
@@ -442,7 +442,7 @@ curl -sS -X POST http://127.0.0.1:18002/graphql \
 
 注意：
 
-- 只带 `X-Tenant` 头不会扩权：`fn::gql::ctx()` 只信 `$auth`，租户来自 `app_user`。
+- 只带 `X-Tenant` 头不会扩权：`fn::gql::ctx()` 只信 `$auth` 对应的 online 会话，账号与租户来自 `$auth.user`。
 - Schema 里只有 `signIn` / `signUp` 两个 mutation；`create/update/delete` 一律走 Custom API。
 - 匿名请求、被停用账号、`suspended` 租户成员访问 `/graphql` 返回 403/401，不会退化成空结果以外的信息泄露。
 - 行级谓词逐行求值，务必带 `where` / `limit`；无过滤全量拉取只适合小租户。
@@ -759,7 +759,7 @@ python scripts/validate_changes.py
 
 > 必须启用 versioned SurrealKV 才能运行历史校验。启动 URI 的 `retention=90d` 默认保留 90 天历史版本，由 compaction 回收过期快照，不是精确到秒的表 TTL，也不会删除普通 `change_event` 行。内存引擎可运行普通鉴权、标签和 CRUD，但无法提供本项目使用的 `SELECT ... VERSION` 能力。
 
-数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、39 条 API、原生存储型 `search_text VALUE` 与 BM25 索引，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record / range<min,max>` 标量边界和原生类型请求队列一致性。
+数据校验脚本 `scripts/validate_data.py` 会检查：集团/租户/演示账号齐全、37 个基线节点存在、资源与 object 节点 1:1、6 条轻量治理边、所有用户有节点和成员关系、所有边端点存在、有限期 ASSOC/ASSIGN 与过期证据存在、Bob 的永久/有限期禁止边、敏感 OA 与 restricted PC 覆盖、平台超管与集团管理员跨租户 assoc；同时验证图缓存、版本读取、41 条 API、原生存储型 `search_text VALUE` 与 BM25 索引，以及 10 个标签类型、13 个定义、17 条标签值、类型版本、`str / float / bool / datetime / record / range<min,max>` 标量边界和原生类型请求队列一致性。
 
 ### 7.2 端到端测试覆盖（`scripts/e2e_test.py`）
 

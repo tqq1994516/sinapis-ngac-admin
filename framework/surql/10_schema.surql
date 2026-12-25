@@ -83,7 +83,10 @@ DEFINE INDEX IF NOT EXISTS resource_search_ft ON resource FIELDS search_text
   FULLTEXT ANALYZER ngac_text BM25(1.2, 0.75);
 
 -- ---------------------------------------------------------------------------
--- Application users authenticated exclusively by native RECORD access.
+-- Application accounts and independent native login sessions.
+-- app_user.login_state is the account-level projection: online while at least
+-- one auth_session is online. Each session owns its access-token jti metadata;
+-- raw access/refresh tokens never enter the database.
 -- ---------------------------------------------------------------------------
 DEFINE TABLE IF NOT EXISTS app_user SCHEMAFULL CHANGEFEED 90d INCLUDE ORIGINAL;
 DEFINE FIELD IF NOT EXISTS username ON app_user TYPE string
@@ -91,12 +94,8 @@ DEFINE FIELD IF NOT EXISTS username ON app_user TYPE string
 DEFINE FIELD IF NOT EXISTS name ON app_user TYPE string DEFAULT "";
 DEFINE FIELD IF NOT EXISTS password_hash ON app_user TYPE string;
 DEFINE FIELD IF NOT EXISTS active ON app_user TYPE bool DEFAULT true;
--- Account-level login state plus native access-token metadata. Only jti/exp/revoked
--- are stored; raw access/refresh tokens never enter the database. The journal is
--- pruned to unexpired entries whenever a new token is issued or logout runs.
 DEFINE FIELD IF NOT EXISTS login_state ON app_user TYPE "online" | "offline" DEFAULT "offline";
 DEFINE FIELD IF NOT EXISTS last_login_at ON app_user TYPE option<datetime> DEFAULT NONE;
-DEFINE FIELD IF NOT EXISTS auth_tokens ON app_user TYPE array<object> FLEXIBLE DEFAULT [];
 DEFINE FIELD IF NOT EXISTS tenant ON app_user TYPE option<record<tenant>>;
 DEFINE FIELD IF NOT EXISTS group ON app_user TYPE option<record<group>>;
 DEFINE FIELD OVERWRITE node ON app_user TYPE option<record<node>> REFERENCE DEFAULT NONE;
@@ -104,6 +103,18 @@ DEFINE FIELD IF NOT EXISTS created_at ON app_user TYPE datetime DEFAULT time::no
 DEFINE INDEX IF NOT EXISTS app_user_username ON app_user FIELDS username UNIQUE;
 DEFINE INDEX IF NOT EXISTS app_user_tenant ON app_user FIELDS tenant;
 DEFINE INDEX IF NOT EXISTS app_user_node ON app_user FIELDS node;
+
+-- RECORD access returns this row, so both the access JWT ID and the refresh
+-- grant subject identify one stable session across native token rotation.
+DEFINE TABLE IF NOT EXISTS auth_session SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD IF NOT EXISTS user ON auth_session TYPE record<app_user>;
+DEFINE FIELD IF NOT EXISTS login_state ON auth_session TYPE "online" | "offline" DEFAULT "online";
+DEFINE FIELD IF NOT EXISTS last_login_at ON auth_session TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS expires_at ON auth_session TYPE datetime;
+DEFINE FIELD IF NOT EXISTS logout_at ON auth_session TYPE option<datetime> DEFAULT NONE;
+DEFINE FIELD IF NOT EXISTS auth_tokens ON auth_session TYPE array<object> FLEXIBLE DEFAULT [];
+DEFINE FIELD IF NOT EXISTS created_at ON auth_session TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS auth_session_user ON auth_session FIELDS user;
 
 -- ---------------------------------------------------------------------------
 -- NGAC relation tables

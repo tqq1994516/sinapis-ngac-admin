@@ -1,8 +1,8 @@
 -- framework/surql/50_api_routes.surql
 -- HTTP endpoints exposed via DEFINE API.
 -- Public URL prefix: /api/ngac/main/<route>
--- Protected business endpoints use fn::mw::auth, which trusts only the native
--- RECORD access identity in $auth and injects $request.context.ctx.
+-- Protected business endpoints use fn::mw::auth, which trusts the native session
+-- identity in $auth and injects its linked account into $request.context.ctx.
 
 -- ---------------------------------------------------------------------------
 -- Database-wide API middleware
@@ -48,6 +48,16 @@ DEFINE API OVERWRITE '/auth/me'
       fn::api::auth_me($request)
     };
 
+DEFINE API OVERWRITE '/auth/sessions'
+  FOR any
+  PERMISSIONS FULL
+  FOR get
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS WHERE fn::route::allow('api:get:/auth/sessions')
+    THEN {
+      fn::api::auth_sessions($request)
+    };
+
 DEFINE API OVERWRITE '/auth/logout'
   FOR any
   PERMISSIONS FULL
@@ -56,6 +66,16 @@ DEFINE API OVERWRITE '/auth/logout'
     PERMISSIONS WHERE fn::route::allow('api:post:/auth/logout')
     THEN {
       fn::api::auth_logout($request)
+    };
+
+DEFINE API OVERWRITE '/auth/logout-all'
+  FOR any
+  PERMISSIONS FULL
+  FOR post
+    MIDDLEWARE api::res::body('json'), fn::mw::auth()
+    PERMISSIONS WHERE fn::route::allow('api:post:/auth/logout-all')
+    THEN {
+      fn::api::auth_logout_all($request)
     };
 
 -- ---------------------------------------------------------------------------

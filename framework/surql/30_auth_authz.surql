@@ -1,19 +1,15 @@
 -- framework/surql/30_auth_authz.surql
 -- Native RECORD access, response helpers, authentication middleware and
--- policy-management authorization helpers. Credentials and token issuance remain
--- native; app_user stores only account login state and unexpired jti metadata.
+-- policy-management authorization helpers. Every login returns an auth_session;
+-- its stable record ID binds access tokens and refresh grants to one device.
 
 -- ---------------------------------------------------------------------------
 -- Native RECORD access for browser SDK authentication
 --
 -- The JS SDK uses this access only for SIGNUP / SIGNIN / refresh / revoke /
 -- invalidate. Business data still goes through DEFINE API routes.
--- Existing seed users can sign in because they use app_user.password_hash.
--- Public sample signup provisions an Acme member user node and assignment;
--- replace it with an invitation/admin provisioning flow in production.
--- ---------------------------------------------------------------------------
--- SIGNIN runs only for a fresh password login. It reactivates the account without
--- clearing revoked jtis, so tokens revoked by an earlier logout stay revoked.
+-- Existing seed users sign in with app_user.password_hash. Public sample signup
+-- provisions an Acme member user node and assignment.
 -- ---------------------------------------------------------------------------
 DEFINE FUNCTION OVERWRITE fn::auth::signin($username: string, $password: string) {
   LET $user = SELECT * FROM ONLY app_user
@@ -24,8 +20,11 @@ DEFINE FUNCTION OVERWRITE fn::auth::signin($username: string, $password: string)
   IF $user = NONE {
     RETURN NONE;
   };
+  LET $login_session = CREATE ONLY auth_session SET
+    user = $user.id,
+    expires_at = time::now() + 30d;
   UPDATE $user.id SET login_state = "online", last_login_at = time::now();
-  RETURN SELECT * FROM app_user WHERE id = $user.id;
+  RETURN SELECT * FROM ONLY $login_session.id;
 };
 
 DEFINE ACCESS OVERWRITE app_user ON DATABASE TYPE RECORD
@@ -40,8 +39,6 @@ DEFINE ACCESS OVERWRITE app_user ON DATABASE TYPE RECORD
       name = IF $display_name = "" THEN $clean_username ELSE $display_name END,
       password_hash = crypto::argon2::generate($password),
       active = true,
-      login_state = "online",
-      last_login_at = time::now(),
       tenant = tenant:acme,
       group = group:nova,
       node = NONE;
@@ -54,30 +51,46 @@ DEFINE ACCESS OVERWRITE app_user ON DATABASE TYPE RECORD
     LET $user = UPDATE ONLY $user.id SET node = $user_node.id;
     RELATE $user_node->assign->node:ua_acme_member SET
       reason = "native signup default membership";
-    RETURN $user;
+    LET $login_session = CREATE ONLY auth_session SET
+      user = $user.id,
+      expires_at = time::now() + 30d;
+    UPDATE $user.id SET login_state = "online", last_login_at = time::now();
+    RETURN $login_session;
   }
   SIGNIN (fn::auth::signin($username, $password))
   WITH REFRESH
   DURATION FOR GRANT 30d, FOR TOKEN 15m, FOR SESSION 30d
   -- AUTHENTICATE runs for signin, refresh and normal bearer authentication. A
-  -- previously unseen jti therefore identifies signin/refresh token issuance;
-  -- subsequent requests with the same jti do not touch last_login_at.
+  -- new jti is registered on the same session, so refresh never creates a device.
   AUTHENTICATE {
-    LET $user = SELECT * FROM ONLY $auth;
-    IF $user = NONE OR $user.active != true OR $user.login_state != "online" {
-      THROW "account_logged_out";
+    LET $login_session = SELECT * FROM ONLY $auth;
+    IF $login_session = NONE OR $login_session.user = NONE {
+      THROW "auth_session_missing";
     };
-    LET $tokens = array::filter($user.auth_tokens ?? [], |$t| $t.exp > time::unix());
+    IF $login_session.login_state != "online" {
+      THROW "auth_session_logged_out";
+    };
+    IF $login_session.expires_at <= time::now() {
+      THROW "auth_session_expired";
+    };
+    LET $user = SELECT * FROM ONLY $login_session.user;
+    IF $user = NONE OR $user.active != true {
+      THROW "account_unavailable";
+    };
+    LET $tokens = array::filter($login_session.auth_tokens ?? [], |$t| $t.exp > time::unix());
     LET $matched = array::first(array::filter($tokens, |$t| $t.jti = $token.jti));
     IF $matched != NONE AND $matched.revoked = true {
       THROW "access_token_revoked";
     };
     IF $matched = NONE {
-      UPDATE $user.id SET
+      LET $now = time::now();
+      UPDATE $login_session.id SET
         auth_tokens = array::union($tokens, [{ jti: $token.jti, exp: $token.exp, revoked: false }]),
-        last_login_at = time::now();
+        last_login_at = $now,
+        expires_at = $now + 30d;
+      UPDATE $user.id SET login_state = "online", last_login_at = $now;
     };
-    RETURN SELECT * FROM app_user WHERE id = $user.id;
+    RETURN SELECT * FROM ONLY $login_session.id;
   };
 
 -- ---------------------------------------------------------------------------
@@ -104,14 +117,20 @@ DEFINE FUNCTION OVERWRITE fn::http::error($status: int, $code: string, $message:
 -- ---------------------------------------------------------------------------
 -- Authentication middleware
 -- SurrealDB validates Authorization: Bearer <native JWT> before the custom API
--- runs. The trusted $auth app_user record ID is the only accepted identity source.
+-- runs. $auth identifies the session; only its linked app_user enters the NGAC
+-- context. Client-supplied device identifiers are never trusted.
 -- ---------------------------------------------------------------------------
 DEFINE FUNCTION OVERWRITE fn::mw::auth($req: object, $next: function) -> object {
   IF $auth = NONE {
     RETURN fn::http::error(401, "unauthorized", "A valid native RECORD access Bearer JWT is required", {});
   };
 
-  LET $user = SELECT * FROM ONLY $auth;
+  LET $login_session = SELECT * FROM ONLY $auth;
+  IF $login_session = NONE OR $login_session.login_state != "online"
+      OR $login_session.expires_at <= time::now() {
+    RETURN fn::http::error(401, "session_unavailable", "Login session is offline, expired or missing", {});
+  };
+  LET $user = SELECT * FROM ONLY $login_session.user;
   IF $user = NONE OR $user.active != true {
     RETURN fn::http::error(401, "account_unavailable", "Account is disabled or missing", {});
   };
@@ -135,6 +154,7 @@ DEFINE FUNCTION OVERWRITE fn::mw::auth($req: object, $next: function) -> object 
   LET $platform = fn::ngac::is_member($user.node, type::record("node", "ua_platform_superadmin"));
 
   LET $ctx = {
+    session_id: $login_session.id,
     user_id: $user.id,
     username: $user.username,
     name: $user.name,

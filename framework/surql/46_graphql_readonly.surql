@@ -15,7 +15,7 @@
 --   they keep their own execution context and can still walk node / assign / assoc /
 --   prohibit / govern while the policy tables stay closed to the client.
 --
---   GraphQL has no middleware, so the caller context is rebuilt from $auth alone:
+--   GraphQL has no middleware, so the caller context is rebuilt from $auth and its user:
 --   fn::gql::ctx() trusts no header (there is no X-Tenant override here) and refuses
 --   disabled accounts, missing NGAC nodes and suspended tenants.
 --
@@ -32,7 +32,13 @@ DEFINE FUNCTION OVERWRITE fn::gql::principal() -> option<object> {
   IF $auth = NONE OR $auth = NULL {
     RETURN NONE;
   };
-  LET $user = SELECT * FROM ONLY $auth;
+  LET $login_session = SELECT * FROM ONLY $auth;
+  IF $login_session = NONE OR $login_session = NULL
+      OR $login_session.login_state != "online"
+      OR $login_session.expires_at <= time::now() {
+    RETURN NONE;
+  };
+  LET $user = SELECT * FROM ONLY $login_session.user;
   IF $user = NONE OR $user = NULL OR $user.active != true {
     RETURN NONE;
   };

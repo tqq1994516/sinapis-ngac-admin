@@ -26,7 +26,7 @@ DEFINE FUNCTION OVERWRITE fn::history::capture($value: object, $event: string, $
   } ELSE {
     $value.group
   };
-  LET $actor = IF $auth != NONE { $auth.id } ELSE { NONE };
+  LET $actor = IF $auth != NONE { $auth.user } ELSE { NONE };
 
   RETURN CREATE ONLY change_event SET
     target = $value.id,

@@ -4,10 +4,10 @@
 
 ## 边界
 
-- **仅以下认证操作使用 SurrealDB JavaScript SDK**：`signup`、`signin`、恢复/续期 token，以及封装的 `logout`。
-- **所有业务操作只调用 `DEFINE API`**：`/auth/me`、资源 CRUD、`/ngac/check`、`/ngac/explain`、`/ngac/graph` 和 `/tags/*`。当前示例页面聚焦 NGAC 与资源；标签接口已通过后端 E2E 验证，可复用 `src/lib/custom-api.ts` 接入页面。
-- 前端不执行 SQL，不直接读写 `app_user`、`resource`、`node` 或策略边表，也不需要独立业务后端。
-- 页面业务层只看到一个 `logout()`；其内部先调用数据库 `POST /auth/logout`，再组合 `revoke()` 和 `invalidate()`。
+- **仅以下认证操作使用 SurrealDB JavaScript SDK**：`signup`、`signin`、恢复/续期 token，以及封装的 `logout` / `logoutAll`。
+- **所有业务操作只调用 `DEFINE API`**：`/auth/me`、`/auth/sessions`、资源 CRUD、`/ngac/check`、`/ngac/explain`、`/ngac/graph` 和 `/tags/*`。当前示例页面聚焦 NGAC 与资源；标签接口已通过后端 E2E 验证，可复用 `src/lib/custom-api.ts` 接入页面。
+- 前端不执行 SQL，不直接读写 `app_user`、`auth_session`、`resource`、`node` 或策略边表，也不需要独立业务后端。
+- 页面提供 `logout()` 与 `logoutAll()`；内部先调用对应数据库登出接口，再组合 `revoke()` 和 `invalidate()`。
 
 ## 启动
 
@@ -30,7 +30,7 @@ npm run dev
 | `carol` | `Password#123` | Acme 管理员：审计解释、图与管理能力 |
 | `superadmin` | `SuperAdmin#123` | 平台超管：跨租户与全图 |
 
-也可在页面注册新账号。样例 `DEFINE ACCESS app_user` 会在同一个 SIGNUP 块中创建 `app_user`、NGAC user node 和到 `ua_acme_member` 的 ASSIGN，因此注册后可立即调用业务 API。**生产环境不应直接沿用公开注册即成为租户成员的策略，应改为邀请或管理员审核开通。**
+也可在页面注册新账号。样例 `DEFINE ACCESS app_user` 会在同一个 SIGNUP 块中创建 `app_user`、NGAC user node、到 `ua_acme_member` 的 ASSIGN 和第一条 `auth_session`，因此注册后可立即调用业务 API。**生产环境不应直接沿用公开注册即成为租户成员的策略，应改为邀请或管理员审核开通。**
 
 ## 认证实现
 
@@ -40,29 +40,30 @@ npm run dev
 await db.signup({ namespace, database, access, variables });
 await db.signin({ namespace, database, access, variables });
 
-// UI 只调用 logout()，不需要知道下面这些步骤。
-await postAuthLogout(access); // 账号 offline，并撤销全部未过期 access jti
+// logout()：当前设备；logoutAll() 使用 /auth/logout-all。
+await postAuthLogout(access); // 当前 session offline，并撤销其未过期 access jti
 await db.revoke(tokens);      // 服务端撤销当前 refresh grant
 await db.invalidate();        // 当前 SDK 连接立即退出认证状态
 ```
 
 实现细节：
 
-1. access 默认 15 分钟，refresh grant/session 默认 30 天，由 SurQL 的 `DEFINE ACCESS ... WITH REFRESH` 配置。
-2. SDK 在 access 到期前自动续期并轮换 refresh；`auth` 事件把最新 token 对同步到封装层，Custom API 始终读取最新 access。
+1. access 默认 15 分钟，refresh grant/session 默认 30 天，由 SurQL 的 `DEFINE ACCESS ... WITH REFRESH` 配置。每次 SIGNUP/SIGNIN 返回一条新的 `auth_session`；refresh 不新增会话。
+2. SDK 在 access 到期前自动续期并轮换 refresh；`auth` 事件把最新 token 对同步到封装层，Custom API 始终读取最新 access。原生 token 的 `ID` 在 refresh 前后保持同一个会话 ID。
 3. token 对放在 `sessionStorage`，只用于当前标签页会话恢复。恢复时显式调用 `authenticate({access, refresh})`，避免依赖已经过期的 access。
 4. 当前服务可能禁止 guest RPC 的 `USE`，所以 `connect()` 不预选 NS/DB；NS/DB 只放在 record `signup/signin` 参数中。
-5. `src/lib/custom-api.ts` 只发 HTTP `Authorization: Bearer <原生JWT>`；SurrealDB 在 Custom API 前验证 JWT，`fn::mw::auth` 再从 `$auth` 获取 `app_user` record ID 并建立 NGAC 上下文。
-6. 身份上下文通过 `GET /auth/me` 获取，页面与接口清单通过 `GET /auth/routes` 获取。
+5. `src/lib/custom-api.ts` 只发 HTTP `Authorization: Bearer <原生JWT>`；SurrealDB 在 Custom API 前验证 JWT，`fn::mw::auth` 从 `$auth` 获取 `auth_session`，再通过 `$auth.user` 获取账号 record ID 并建立 NGAC 上下文。
+6. 身份与当前会话通过 `GET /auth/me` 获取，账号的会话列表通过 `GET /auth/sessions` 获取，页面与接口清单通过 `GET /auth/routes` 获取。
 
 ## 登出的准确语义
 
-- 原生 SIGNIN 校验密码后把账号设为 `online`，SIGNUP 创建的用户也是 `online`。`last_login_at` 表示最近一次成功登录或原生 refresh 的登记时间。
-- `AUTHENTICATE` 通过首次见到的 access `jti` 区分新签发 token 与普通请求：登录和 refresh 时登记 `{jti, exp, revoked:false}` 并更新时间，普通业务请求只校验，不重复更新时间。
-- `POST /auth/logout` 把账号设为 `offline`，并将全部未过期 jti 标为 `revoked:true`。因此这是**账号级全设备即时登出**，不只是当前标签页；已签发 access 再调用业务 API 会立即得到 401。
-- 浏览器随后调用 `revoke()` 撤销当前 refresh grant，旧 refresh 不能重放；`invalidate()` 清理当前 SDK 连接。如果调用数据库登出时 access 已过期，封装会先用完整 token 对 refresh 一次，再重试数据库登出。
-- 重新登录不会清空旧 jti 的撤销标记；新 token 可以使用，旧 token 不会复活。过期 jti 会由后续认证请求清理，原始 access/refresh token 永不入库。
-- `/auth/me` 只暴露 `login_state` 和 `last_login_at` 安全投影，不返回 `auth_tokens` 或密码哈希。
+- 原生 SIGNIN 校验密码后创建一条 `online` 会话；SIGNUP 创建账号后也创建第一条会话。会话的 `last_login_at` 表示该设备最近一次成功登录或原生 refresh 的登记时间，账号行只保存聚合投影。
+- `AUTHENTICATE` 通过首次见到的 access `jti` 区分新签发 token 与普通请求：登录和 refresh 时在当前会话登记 `{jti, exp, revoked:false}` 并更新时间，普通业务请求只校验，不重复更新时间。
+- `POST /auth/logout` 只把当前 `$auth` 会话设为 `offline`，并撤销其未过期 jti。当前设备的 access/refresh 立即失效，其他在线设备仍可继续调用和 refresh。
+- `POST /auth/logout-all` 把 `$auth.user` 下全部会话设为 `offline` 并撤销各自 jti。其他设备的 grant 不需要被当前浏览器逐个枚举，数据库会在 refresh 的 AUTHENTICATE 阶段拒绝 offline 会话。
+- 两种浏览器封装随后都调用 `revoke()` 撤销当前 refresh grant、`invalidate()` 清理当前 SDK 连接。如果调用数据库登出时 access 已过期，封装会先用完整 token 对 refresh 一次，再重试数据库登出。
+- 重新登录创建新会话，不清除旧会话的撤销状态；新 token 可以使用，旧 token 不会复活。过期 jti 会由后续认证请求清理，原始 access/refresh token 永不入库。
+- `/auth/me` 只暴露账号和当前会话的安全投影，`/auth/sessions` 只返回本账号脱敏会话；两者都不返回 `auth_tokens` 或密码哈希。
 - 浏览器封装只是开发体验边界，不是安全边界：前端代码可以被查看或修改，真正的鉴权仍在数据库 Custom API 和 NGAC 函数中执行。
 
 ## 路由与页面权限
@@ -75,7 +76,7 @@ await db.invalidate();        // 当前 SDK 连接立即退出认证状态
 
 ## 页面中的 Custom API 示例
 
-- 当前身份：`GET /auth/me`，返回原生 `$auth` 对应的 `context`、投影后的 `user` 与 `routes` 清单。
+- 当前身份：`GET /auth/me`，返回 `context`、安全 `user`、当前 `session` 与 `routes` 清单；`GET /auth/sessions` 返回本账号多设备会话列表。
 - 资源中心：`GET /resources`、`POST /resources`、`DELETE /resources/:id`，行范围与列掩码由数据库策略决定。
 - 权限诊断：`POST /ngac/check`；管理员可调用 `POST /ngac/explain` 查看阻塞点与证据。
 - 图审计：`GET /ngac/graph`，平台超管可留空 tenant 查询全图；统计面板同时展示 ASSIGN、ASSOC、PROHIBIT 与轻量 GOVERN。
@@ -93,7 +94,7 @@ npm run build      # 生产构建
 npm run test:sdk   # 真实 WebSocket SDK + HTTP Custom API 全链路
 ```
 
-`test:sdk` 覆盖：原生注册、refresh 更新登录时间、普通请求不重复更新时间、token 元数据不泄漏、`$auth` 身份上下文、新用户 NGAC 权限、资源创建、已签发 access 登出后立即失效、refresh 重放失败、重新登录不复活旧 token，以及既有 carol 登录和管理员清理。GitHub Actions 也会执行这些检查。
+`test:sdk` 使用两个独立 SDK 连接，覆盖：原生注册与第二设备登录、refresh 保持同一会话且不新增设备、普通请求不重复更新时间、token 元数据不泄漏、新用户 NGAC 权限与资源创建、当前设备登出不影响另一设备、旧 refresh 重放失败、重新登录创建新会话且不复活旧 token，以及全设备登出后两个设备的 access/refresh 都失效。GitHub Actions 也会执行这些检查。
 
 ## GitHub Pages 部署
 
